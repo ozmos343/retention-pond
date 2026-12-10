@@ -146,7 +146,9 @@ a breaking change to an existing one.
 | `GET /api/login` | public | returns a message; the real login is the post below |
 | `POST /api/login` | passcode in body | sha-256 compare; sets the session cookie on success |
 | `GET /api/search?q=…&source=youtube\|soundcloud\|suno&offset=…&limit=…` | passcode session | search results, paged (10/page; offset cap 190). suno returns 501 — suno search is auth-gated, url paste is the supported route |
-| `GET /api/queue` | passcode session | all jobs, newest first, with status + errors |
+| `GET /api/queue` | passcode session | all jobs, newest first, with status + errors; reading it sweeps done jobs older than 1 hour into the download history (see below) |
+| `GET /api/history` | passcode session | download history: done jobs that left the active queue, newest first, capped at the last 100 |
+| `POST /api/clear-done` | passcode session | moves ALL done jobs from the active queue to history immediately, regardless of age; returns `{"ok": true, "moved": N}` |
 | `POST /api/enqueue` | passcode session | one job (`{source, id, title, url}`) or a playlist/set/album expansion (`{playlist_url}`); dedup by origin id; returns `{queued, skipped}` or `{status: "queued"\|"already"}` |
 | `POST /api/retry` | passcode session | re-queues a failed job by `job_id` (only failed jobs) |
 | `POST /api/delete` | passcode session | deletes a finished download by library `id` (`{id: "yt:…"}`); removes the entry from `library.json` and its mp3 + cover jpg from disk; 404 when the id is not in the library |
@@ -163,6 +165,20 @@ partial mp3/jpg. a cancelled job never resumes and never leaves a
 partial file. delete is library-only: only entries in `library.json`
 can be deleted, which is also what keeps the seed tracks out of
 reach — they are never in the library.
+
+**download history.** done jobs do not sit in the active queue
+forever: on every `GET /api/queue` read, done jobs whose
+`finished_at` is older than 1 hour move into `history.json` (newest
+first, capped at the last 100 entries — the oldest entry is evicted
+when the cap is hit). only status `done` moves; failed jobs stay in
+the active queue until retried or cleared, and queued / downloading /
+tagging jobs are never touched. `GET /api/history` returns the history
+list, newest first. `POST /api/clear-done` moves ALL done jobs to
+history immediately, regardless of age, and reports how many moved.
+history entries are the completed job records as they were (they
+carry `finished_at`); the library entry is what makes a history row
+playable — a track deleted from the library afterwards has no play
+control in the history list.
 
 a library entry: `id` (`yt:<video-id>` / `sc:<track-id>` /
 `suno:<clip-id>`), `title`, `artist`, `album`, `duration` (seconds),

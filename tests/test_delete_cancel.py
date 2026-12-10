@@ -25,6 +25,7 @@ import time
 import unittest
 import urllib.request
 import urllib.error
+from datetime import datetime, timezone
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEST_PASSCODE = "test-passcode-only-for-tests"
@@ -103,6 +104,12 @@ class DeleteCancelTest(unittest.TestCase):
         # a job that is already cancelled before the worker claims
         # it, plus the partial file it would have left behind; and
         # one failed + one done job for the cancel edge cases.
+        # the done job's finished_at is now, not a fixed old date:
+        # the queue-read sweep moves done jobs older than 1h into
+        # history, and a stale stamp would sweep it out from under
+        # the cancel-done test below.
+        now_iso = datetime.now(timezone.utc).isoformat().replace(
+            "+00:00", "Z")
         cls.precancel_id = "job-precancelled"
         cls.precancel_mp3 = "Pre - Cancel [precancel1].mp3"
         with open(os.path.join(yt_dir, cls.precancel_mp3), "wb") as f:
@@ -125,7 +132,7 @@ class DeleteCancelTest(unittest.TestCase):
              "origin_url": "https://www.youtube.com/watch?v=done1",
              "album": "", "status": "done", "error": None,
              "added_at": "2026-12-09T00:00:00Z",
-             "finished_at": "2026-12-09T00:01:00Z", "tag_source": None},
+             "finished_at": now_iso, "tag_source": None},
         ]
         with open(os.path.join(cls.tmp, "queue.json"), "w") as f:
             json.dump(queue, f)

@@ -24,6 +24,11 @@ VERSION = "1.1.0"
 BASE = os.path.dirname(os.path.abspath(__file__))
 QUEUE_FILE = os.path.join(BASE, "queue.json")
 LIBRARY_FILE = os.path.join(BASE, "library.json")
+HISTORY_FILE = os.path.join(BASE, "history.json")
+# history: done jobs leave the active queue after this long (1h) into
+# history.json, newest first, capped at this many entries.
+HISTORY_AGE_SECONDS = 3600
+HISTORY_CAP = 100
 TMP_DIR = os.path.join(BASE, "tmp")
 AUDIO_ROOT = "/home/ubuntu/music-audio"
 YT_DIR = os.path.join(AUDIO_ROOT, "youtube")
@@ -89,6 +94,7 @@ MB_UA = "tunes-add/1.0 (oz)"
 state_lock = threading.Lock()
 queue = []          # list of job dicts
 library = []        # list of completed entries
+history = []        # done jobs moved out of the queue, newest first
 _mb_lock = threading.Lock()
 _mb_last = 0.0
 _host_lock = threading.Lock()
@@ -112,10 +118,11 @@ def save_json(path, data):
 
 
 def load_state():
-    global queue, library
+    global queue, library, history
     with state_lock:
         queue = load_json(QUEUE_FILE, [])
         library = load_json(LIBRARY_FILE, [])
+        history = load_json(HISTORY_FILE, [])
 
 
 def save_queue():
@@ -126,6 +133,89 @@ def save_queue():
 def save_library():
     with state_lock:
         save_json(LIBRARY_FILE, library)
+
+
+def save_history():
+    with state_lock:
+        save_json(HISTORY_FILE, history)
+
+
+def _parse_iso(s):
+    try:
+        return datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _history_prepend_locked(jobs):
+    """Prepend job records to history, newest first, capped at
+    HISTORY_CAP. Caller must hold state_lock."""
+    ordered = sorted(
+        jobs,
+        key=lambda j: _parse_iso(j.get("finished_at"))
+        or _parse_iso(j.get("added_at")) or _EPOCH,
+        reverse=True)
+    history[:] = ordered + history[:]
+    del history[HISTORY_CAP:]
+
+
+def sweep_done_to_history():
+    """Move done jobs older than HISTORY_AGE_SECONDS from the active
+    queue into history. Called on GET /api/queue read (the client
+    polls the queue every 2s while /add is open, so the sweep happens
+    naturally; no background thread). Only status done moves — failed
+    jobs stay until retried or cleared, and queued / downloading /
+    tagging jobs are never touched. A done job with no finished_at
+    gets stamped with now (its completion time was never recorded)
+    and stays — its age is unknown. Returns the number moved."""
+    global queue
+    now = datetime.now(timezone.utc)
+    movers = []
+    changed = False
+    with state_lock:
+        keep = []
+        for j in queue:
+            if j.get("status") != "done":
+                keep.append(j)
+                continue
+            fin = _parse_iso(j.get("finished_at"))
+            if fin is None:
+                j["finished_at"] = now_iso()
+                changed = True
+                keep.append(j)
+                continue
+            if (now - fin).total_seconds() > HISTORY_AGE_SECONDS:
+                movers.append(j)
+            else:
+                keep.append(j)
+        if movers or changed:
+            queue = keep
+            _history_prepend_locked(movers)
+    if movers or changed:
+        save_queue()
+        save_history()
+    return len(movers)
+
+
+def clear_done_to_history():
+    """Move ALL done jobs in the active queue to history immediately,
+    regardless of age. Returns the number moved."""
+    global queue
+    with state_lock:
+        movers = [j for j in queue if j.get("status") == "done"]
+        if movers:
+            queue = [j for j in queue if j.get("status") != "done"]
+            for j in movers:
+                if _parse_iso(j.get("finished_at")) is None:
+                    j["finished_at"] = now_iso()
+            _history_prepend_locked(movers)
+    if movers:
+        save_queue()
+        save_history()
+    return len(movers)
 
 
 def now_iso():
@@ -1082,10 +1172,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/queue":
             if not self._require_auth():
                 return
+            sweep_done_to_history()
             with state_lock:
                 jobs = sorted(queue, key=lambda j: j.get("added_at", ""),
                               reverse=True)
             return self._json(200, jobs)
+        if path == "/api/history":
+            if not self._require_auth():
+                return
+            with state_lock:
+                hist = list(history)
+            return self._json(200, hist)
         self._json(404, {"error": "not found"})
 
     def do_POST(self):
@@ -1121,6 +1218,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self._require_auth():
                 return
             return self._cancel()
+        if path == "/api/clear-done":
+            if not self._require_auth():
+                return
+            return self._clear_done()
         # unknown path: drain the body for the same keep-alive reason
         # as _require_auth (an unread body poisons the connection).
         self._body()
@@ -1418,6 +1519,13 @@ class Handler(BaseHTTPRequestHandler):
             library[:] = [e for e in library if e.get("id") != lib_id]
         save_library()
         self._json(200, {"ok": True, "id": lib_id, "deleted": deleted})
+
+    def _clear_done(self):
+        # the body, if any, is drained so a keep-alive connection is
+        # not poisoned (same reason as _require_auth).
+        self._body()
+        moved = clear_done_to_history()
+        self._json(200, {"ok": True, "moved": moved})
 
     def _cancel(self):
         data = self._body()

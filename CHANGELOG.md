@@ -19,6 +19,29 @@ running ones. additive only — no existing endpoint changes behaviour.
   post-download, pre-tagging, pre-library-write), removing the job
   and deleting any partial file — a cancelled job never resumes and
   never leaves a partial mp3/jpg behind. a done job gets 400.
+- download history (oz's refinement, same version): done jobs leave
+  the active queue into a viewable download history. `GET /api/queue`
+  sweeps done jobs whose `finished_at` is older than 1 hour into
+  `history.json` (newest first, capped at the last 100 entries) —
+  the sweep runs on read, no background thread; the client polls the
+  queue every 2s while /add is open, so it happens naturally. only
+  status `done` moves: failed jobs stay until retried or cleared, and
+  queued / downloading / tagging jobs are never touched. a done job
+  with no `finished_at` gets stamped with now and stays (its age is
+  unknown). `GET /api/history` (passcode session) returns the history
+  list, newest first. `POST /api/clear-done` (passcode session) moves
+  ALL done jobs to history immediately regardless of age and returns
+  `{"ok": true, "moved": N}`.
+- `tests/test_history.py`: real `app.py` in a temp dir with
+  test-only credentials; covers the sweep moving a 61-minute-old done
+  job and leaving a 30-minute-old done job, a failed job, and an
+  unstamped done job (stamped, stays) in the queue, the 100-entry
+  cap evicting the oldest entry, clear-done moving all done jobs
+  (and moving zero when the queue has none), newest-first ordering,
+  and 401s for history / clear-done unauthenticated. the existing
+  delete/cancel suite's seeded done job now carries a fresh
+  `finished_at` so the sweep does not move it out from under the
+  cancel-done test.
 - `tests/test_delete_cancel.py`: real `app.py` in a temp dir with
   test-only credentials and a stub yt-dlp; covers delete removing
   the entry + both files and refusing unknown ids, cancel removing a
@@ -46,7 +69,12 @@ running ones. additive only — no existing endpoint changes behaviour.
   as recently-added rows (inline in the embed, mp3 link standalone) —
   the anchor markup is one shared helper, and the queue list carries
   class `tracks` so the player's delegated tap handler wires it in the
-  embed. `ui/add.css` gains the button rules + a cancelling badge;
+  embed. a download-history section (same play path per row; rows for
+  tracks deleted from the library carry no play control) and a
+  "clear done" button on the queue (visible when done rows exist,
+  `POST /api/clear-done`, done rows leave the queue and appear in
+  history without a reload). `ui/add.css` gains the button rules + a
+  cancelling badge;
   la.playa's `build.py` CSS keeps its own copy of the `#add-*` rules,
   so those rules need copying there too for the embed to match (player
   repo, not touched here). the embedded surface picks the client up on
