@@ -1,0 +1,16 @@
+# generated from the live venv on ec2 54.204.96.124, 2026-12-09
+# (`/home/ubuntu/tunes-add/venv/bin/pip freeze`).
+# there was no requirements.txt before this — the venv was the only record.
+# yt-dlp needs frequent updates; youtube changes break old versions.
+brotli==1.2.1
+certifi==2026.11.20
+charset-normalizer==3.5.3
+idna==3.21
+mutagen==1.48.1
+pycryptodome==4.7.0
+pycryptodomex==3.24.2
+requests==2.34.2
+urllib3==2.8.0
+websockets==17.4
+yt-dlp==2026.12.6
+yt-dlp-ejs==0.9.0
