@@ -51,7 +51,11 @@
 <p class="sub" id="add-status"></p>
 <div id="add-results"></div>
 <h2>download queue</h2>
-<ul id="add-queue-list"></ul>
+<!-- class="tracks": the player's tap handler is delegated per
+     ul.tracks (load + afterSwap), so done-row anchors play inline in
+     the embed. the standalone page has no player, so the class only
+     affects which CSS rules apply there. -->
+<ul id="add-queue-list" class="tracks"></ul>
 <p class="sub">the queue is the box's own — it keeps downloading even if you close this page.</p>
 </div>
 </section>

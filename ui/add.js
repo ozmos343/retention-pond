@@ -20,7 +20,13 @@
 // rows link to /track/... and play inline) and the standalone page
 // serves it on its own (no registry, so the same rows link straight to
 // the mp3s). the row markup is decided at render time from whether the
-// registry exists — no config flag, no second client to drift.
+// registry exists — no config flag, no second client to drift. the
+// same rule covers the download queue's done rows (they play through
+// the same anchor + registry path) and the queue list itself carries
+// class "tracks" so the player's delegated tap handler wires it.
+// recently-added rows also carry a delete button (confirm, then
+// POST /api/delete) and queued/downloading/tagging rows a cancel
+// button (POST /api/cancel) — both surfaces, same code.
 (function () {
   var currentDestroy = null;
   function initAdd() {
@@ -549,6 +555,10 @@
   var recentEl = document.getElementById('add-recent');
   var recentCountEl = document.getElementById('add-recent-count');
   var lastDone = -1;
+  // the library, keyed by library id — the download queue's done rows
+  // look their entry up here for the play control (the job itself
+  // carries only source + origin_id, no audio url).
+  var libraryById = {};
   // decided once per refresh: inline playback is available exactly when
   // the player's row registry is present. no config flag to drift.
   function canPlayInline() {
@@ -564,6 +574,41 @@
     var raw = String(e.id || '').split(':').slice(1).join(':');
     return prefix + raw;
   }
+  // the library id for a queue job: same prefix scheme as the service
+  // writes into library.json (yt: / sc: / suno: + origin id).
+  function libIdFor(job) {
+    var prefix = { youtube: 'yt:', soundcloud: 'sc:', suno: 'suno:' }[job.source] || '';
+    return prefix + (job.origin_id || '');
+  }
+  // one track anchor, shared by the recently-added list and the done
+  // rows of the download queue — the two must never drift apart.
+  // embed: /track/<slug>/ + data-* for the player registry, so the row
+  // plays inline. standalone: the mp3 url itself, nothing else.
+  function trackAnchorHtml(e) {
+    var dur = Math.max(0, Math.floor(e.duration || 0));
+    var durStr = Math.floor(dur / 60) + ':' + ('0' + (dur % 60)).slice(-2);
+    var clip = e.source === 'suno' ? String(e.id || '').split(':').slice(1).join(':') : '';
+    var inline = canPlayInline();
+    var href = inline ? '/track/' + escHtml(slugFor(e)) + '/' : escHtml(e.audio_url || '');
+    var attrs = inline ? (' data-id="' + escHtml(e.id) + '"'
+      + ' data-url="' + escHtml(e.audio_url) + '"'
+      + ' data-dur="' + (dur * 1000) + '"'
+      + ' data-artist="' + escHtml(e.artist) + '"'
+      + ' data-source="' + escHtml(e.source) + '"'
+      + (clip ? ' data-suno-clip="' + escHtml(clip) + '"' : '')
+      + (e.album ? ' data-album="' + escHtml(e.album) + '"' : '')
+      + (e.cover_url ? ' data-cover="' + escHtml(e.cover_url) + '"' : '')) : '';
+    return '<a class="t has-artist" href="' + href + '"' + attrs + '>'
+      + '<span class="t-title">' + escHtml(e.title) + '</span>'
+      + '<span class="t-artist">' + escHtml(e.artist) + '</span>'
+      + '<span class="src">' + escHtml(e.source) + '</span>'
+      + '<span class="dur">[' + durStr + ']</span></a>';
+  }
+  function updateRecentCount() {
+    if (!recentCountEl) return;
+    var n = recentEl ? recentEl.querySelectorAll('li a.t').length : 0;
+    recentCountEl.textContent = '(' + n + ' track' + (n === 1 ? '' : 's') + ')';
+  }
   function refreshLibrary() {
     if (!recentEl) return;
     svc('/api/library.json').then(function (r) {
@@ -573,43 +618,111 @@
       var items = (Array.isArray(lib) ? lib : []).slice().sort(function (a, b) {
         return String(b.added_at || '').localeCompare(String(a.added_at || ''));
       }).slice(0, 50);
+      libraryById = {};
+      items.forEach(function (e) { libraryById[e.id] = e; });
       if (!items.length) {
         recentEl.innerHTML = '<li><span class="sub">nothing added yet — search above and queue a track.</span></li>';
       } else {
-        var inline = canPlayInline();
         recentEl.innerHTML = items.map(function (e) {
-          var dur = Math.max(0, Math.floor(e.duration || 0));
-          var durStr = Math.floor(dur / 60) + ':' + ('0' + (dur % 60)).slice(-2);
-          var clip = e.source === 'suno' ? String(e.id || '').split(':').slice(1).join(':') : '';
-          // embed: /track/<slug>/ + data-* for the player registry.
-          // standalone: the mp3 url itself, nothing else.
-          var href = inline ? '/track/' + escHtml(slugFor(e)) + '/' : escHtml(e.audio_url || '');
-          var attrs = inline ? (' data-id="' + escHtml(e.id) + '"'
-            + ' data-url="' + escHtml(e.audio_url) + '"'
-            + ' data-dur="' + (dur * 1000) + '"'
-            + ' data-artist="' + escHtml(e.artist) + '"'
-            + ' data-source="' + escHtml(e.source) + '"'
-            + (clip ? ' data-suno-clip="' + escHtml(clip) + '"' : '')
-            + (e.album ? ' data-album="' + escHtml(e.album) + '"' : '')
-            + (e.cover_url ? ' data-cover="' + escHtml(e.cover_url) + '"' : '')) : '';
           return '<li data-title="' + escHtml(((e.title || '') + ' ' + (e.artist || '')).toLowerCase()) + '">'
-            + '<a class="t has-artist" href="' + href + '"' + attrs + '>'
-            + '<span class="t-title">' + escHtml(e.title) + '</span>'
-            + '<span class="t-artist">' + escHtml(e.artist) + '</span>'
-            + '<span class="src">' + escHtml(e.source) + '</span>'
-            + '<span class="dur">[' + durStr + ']</span></a></li>';
+            + trackAnchorHtml(e)
+            // every recently-added row is a service-library download
+            // by construction, so every row gets a delete button.
+            + '<button type="button" class="r-del" data-id="' + escHtml(e.id) + '">delete</button></li>';
         }).join('');
+        bindDeleteButtons(recentEl);
       }
-      if (recentCountEl) {
-        recentCountEl.textContent = '(' + items.length + ' track' + (items.length === 1 ? '' : 's') + ')';
-      }
+      updateRecentCount();
       if (window.__playerRegisterRows) window.__playerRegisterRows(recentEl);
     }).catch(function () {
       /* leave the build-time snapshot in place */
     });
   }
 
+  // ---- delete a library entry -------------------------------------------
+  // the delete button lives inside a player track row (ul.tracks), so
+  // its handler stops propagation: without that, the player's delegated
+  // tap handler would play the track when the button is clicked. the
+  // handler is bound per button, not delegated on the list — a
+  // delegated listener on the same ul would run after the player's
+  // (it was attached first), too late to stop it.
+  function bindDeleteButtons(container) {
+    Array.prototype.forEach.call(container.querySelectorAll('.r-del'), function (btn) {
+      btn.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        ev.preventDefault();
+        var li = btn.closest('li');
+        var a = li ? li.querySelector('a.t') : null;
+        var title = a ? (a.querySelector('.t-title') || {}).textContent : '';
+        deleteEntry(btn.getAttribute('data-id'), title, btn, li);
+      });
+    });
+  }
+  function deleteEntry(id, title, btn, li) {
+    if (!window.confirm('delete "' + (title || id) + '" from the library? the mp3 and cover are removed from the disk.')) return;
+    btn.disabled = true;
+    btn.textContent = 'deleting…';
+    svc('/api/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: id }),
+    }).then(function (r) {
+      if (r.status === 401) { showPass(); throw new Error('auth'); }
+      return r.json().then(function (d) { return { status: r.status, body: d }; });
+    }).then(function (res) {
+      var d = res.body || {};
+      if (d.error) {
+        setStatus(d.error);
+        btn.disabled = false;
+        btn.textContent = 'delete';
+        return;
+      }
+      if (li && li.parentNode) li.parentNode.removeChild(li);
+      delete libraryById[id];
+      updateRecentCount();
+      if (recentEl && !recentEl.querySelector('li a.t')) {
+        recentEl.innerHTML = '<li><span class="sub">nothing added yet — search above and queue a track.</span></li>';
+      }
+      setStatus('deleted ' + (title || id) + '.');
+    }).catch(function (e) {
+      if (e && e.message === 'auth') return;
+      btn.disabled = false;
+      btn.textContent = 'delete';
+      setStatus('could not delete it — try again.');
+    });
+  }
+
   // ---- download queue ---------------------------------------------------
+  // jobs flagged for abandonment keep a "cancelling" badge across the
+  // 2s re-renders until the worker drops them from the queue.
+  var cancelling = {};
+  function cancelJob(job, btn, stEl) {
+    if (btn) btn.disabled = true;
+    svc('/api/cancel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ job_id: job.job_id }),
+    }).then(function (r) {
+      if (r.status === 401) { showPass(); throw new Error('auth'); }
+      return r.json().then(function (d) { return { status: r.status, body: d }; });
+    }).then(function (res) {
+      var d = res.body || {};
+      if (d.error) {
+        setStatus(d.error);
+        if (btn) btn.disabled = false;
+        return;
+      }
+      if (d.status === 'cancelling') {
+        cancelling[job.job_id] = true;
+        if (stEl) stEl.textContent = 'cancelling';
+      }
+      refreshQueue();
+    }).catch(function (e) {
+      if (e && e.message === 'auth') return;
+      if (btn) btn.disabled = false;
+      setStatus('could not cancel it — try again.');
+    });
+  }
   function refreshQueue() {
     if (!authed) return;
     svc('/api/queue').then(function (r) {
@@ -630,14 +743,27 @@
       }
       jobs.forEach(function (job) {
         var li = document.createElement('li');
-        var name = document.createElement('span');
-        name.style.flex = '1';
-        name.style.minWidth = '0';
-        name.textContent = (job.title || job.origin_id || job.job_id) + ' · ' + (job.source || '');
+        li.setAttribute('data-title', ((job.title || '') + ' ' + (job.source || '')).toLowerCase());
+        // a done job plays like a recently-added row: the same anchor
+        // markup, from the library entry (the job carries no audio
+        // url). until the library refresh lands the entry, the row
+        // is a plain name — the play control appears on the next
+        // poll, at most 2s later.
+        var entry = job.status === 'done' ? libraryById[libIdFor(job)] : null;
+        if (entry) {
+          var tmp = document.createElement('div');
+          tmp.innerHTML = trackAnchorHtml(entry);
+          li.appendChild(tmp.firstChild);
+        } else {
+          var name = document.createElement('span');
+          name.style.flex = '1';
+          name.style.minWidth = '0';
+          name.textContent = (job.title || job.origin_id || job.job_id) + ' · ' + (job.source || '');
+          li.appendChild(name);
+        }
         var st = document.createElement('span');
-        st.className = 'st ' + (job.status || '');
-        st.textContent = job.status || '';
-        li.appendChild(name);
+        st.className = 'st ' + (cancelling[job.job_id] ? 'cancelling' : (job.status || ''));
+        st.textContent = cancelling[job.job_id] ? 'cancelling' : (job.status || '');
         li.appendChild(st);
         if (job.error) {
           var err = document.createElement('span');
@@ -658,7 +784,33 @@
           });
           li.appendChild(rb);
         }
+        // queued / downloading / tagging can all be cancelled — the
+        // service drops queued jobs at once and flags running ones
+        // for the worker to abandon. failed jobs already have
+        // retry; done jobs cannot be cancelled (400).
+        if (job.status === 'queued' || job.status === 'downloading' || job.status === 'tagging') {
+          var cb = document.createElement('button');
+          cb.type = 'button';
+          cb.className = 'q-cancel';
+          cb.textContent = 'cancel';
+          cb.disabled = !!cancelling[job.job_id];
+          cb.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            ev.preventDefault();
+            cancelJob(job, cb, st);
+          });
+          li.appendChild(cb);
+        }
         queueEl.appendChild(li);
+      });
+      // done-row anchors are player rows too: register them so they
+      // play inline in the embed, exactly like recently-added rows.
+      if (window.__playerRegisterRows) window.__playerRegisterRows(queueEl);
+      // prune the cancelling set: jobs that left the queue are done.
+      var stillThere = {};
+      jobs.forEach(function (j) { stillThere[j.job_id] = true; });
+      Object.keys(cancelling).forEach(function (id) {
+        if (!stillThere[id]) delete cancelling[id];
       });
     }).catch(function (e) {
       if (e && e.message === 'auth') return;

@@ -66,6 +66,16 @@ ul.tracks li .src{color:#ff00c8;font-size:12px;white-space:nowrap}
 #add-queue-list .st.done{border-color:#00ff66;color:#00ff66}
 #add-queue-list .st.downloading{border-color:#ffb000;color:#ffb000}
 #add-queue-list .st.tagging{border-color:#00e5d0;color:#00e5d0}
+#add-queue-list .st.cancelling{border-color:#ffb000;color:#ffb000}
+/* action buttons in the two lists: delete on recently-added rows,
+   cancel (and the existing retry) on queue rows. same look as the
+   result rows' queue buttons. note: la.playa keeps its own copy of
+   the #add-* rules in build.py's CSS — copy these rules there too or
+   the embed renders the buttons unstyled. */
+#add-queue-list button{background:#0a0a0a;color:#00e5d0;border:1px solid #00e5d0;font:inherit;cursor:pointer;padding:8px 14px;min-height:44px;flex:none}
+#add-queue-list button:disabled{color:#555;border-color:#333;cursor:default}
+ul.tracks li button.r-del{background:#0a0a0a;color:#ff00c8;border:1px solid #ff00c8;font:inherit;cursor:pointer;padding:8px 14px;min-height:44px;flex:none}
+ul.tracks li button.r-del:disabled{color:#555;border-color:#333;cursor:default}
 #add-pass{border:1px dashed #ff00c8;padding:16px;margin:16px 0;max-width:640px}
 #add-pass input{background:#0a0a0a;color:#d8ffe9;border:1px solid #ff00c8;padding:10px 12px;font:inherit;margin-right:8px}
 #add-pass button{background:#ff00c8;color:#050505;border:0;font:inherit;font-weight:700;cursor:pointer;padding:10px 16px;min-height:44px}
