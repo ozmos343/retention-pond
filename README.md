@@ -50,8 +50,8 @@ a docker image is planned; v1.0.0 ships the bare-metal path, which is
 the one proven on the live box.
 
 ```sh
-git clone https://github.com/ozmos343/tunes-add.git
-cd tunes-add
+git clone https://github.com/ozmos343/retention-pond.git
+cd retention-pond
 python3.12 -m venv venv
 venv/bin/pip install -r requirements.txt
 ```
@@ -71,7 +71,7 @@ permissions (`chmod 600 cookies.txt`). the `.env` file wants the same
 then run it:
 
 ```sh
-venv/bin/python app.py          # listens on 0.0.0.0:8471
+venv/bin/python app.py          # listens on 127.0.0.1:8471 by default
 ```
 
 or as a service (edit the paths in `tunes-add.service` to match your
@@ -90,11 +90,31 @@ caddy in front of it (edit the domains/paths in
 - `audio.<your-domain>` serves the finished mp3s from your audio dir
 
 the audio dir defaults to `/home/ubuntu/music-audio` with `youtube/`,
-`soundcloud/`, and `suno-added/` underneath — that, the audio host,
-the cors allowlist, and the seed-library dirs are still hardcoded in
-`app.py` in v1.0.0. making them config is the next step after this
-extraction; for now, run it at those paths or edit the constants at
-the top of `app.py`.
+`soundcloud/`, and `suno-added/` underneath. the la.playa-isms that
+used to be hardcoded in `app.py` are env vars now (all optional —
+the defaults reproduce oz's instance exactly):
+
+- `CORS_ORIGINS` — comma-separated origins allowed to call the api.
+  an entry supports a `*` glob for one dns-label segment
+  (`https://player-*.vercel.app` covers every player preview deploy).
+  default: `https://tunes.casuconsulto.click`,
+  `https://audio.casuconsulto.click`,
+  `https://player-phi-ochre.vercel.app`, `https://player-*.vercel.app`.
+  **your client's origin must be in this list or the browser will
+  refuse the calls** — that is the most common "it doesn't work"
+  after a fresh install.
+- `AUDIO_ROOT` — where finished mp3s land (default
+  `/home/ubuntu/music-audio`).
+- `AUDIO_HOST` — the public base url those mp3s are served from
+  (default `https://audio.casuconsulto.click`); it is baked into every
+  library entry's `audio_url`.
+- `SEED_DIRS` — comma-separated absolute dirs of seed suno mp3s,
+  used only to dedup suno downloads against a seed library. usually
+  unset; without it, suno dedup falls back to the service library +
+  the active queue.
+- `PORT` — the port the service listens on (default `8471`). it binds
+  `127.0.0.1` only — put caddy (or any reverse proxy) in front of it
+  for anything public; never expose the port directly.
 
 ## the operator's checklist (the honest part)
 

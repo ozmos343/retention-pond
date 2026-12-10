@@ -18,6 +18,11 @@ tunes-add 1.1.2 — the service as it runs live on
   checklist
 
 the api contract in the readme is frozen from here: new work is
-additive only. the la.playa-isms still hardcoded in `app.py` (cors
-allowlist, audio host/root, seed dirs, bind address, port) become
-config in the next step — not in this release.
+additive only.
+
+config-ification (same release, step 3 of the extraction): the
+la.playa-isms are env vars now, defaults reproducing oz's instance
+exactly — `CORS_ORIGINS` (comma-separated origins, `*` glob for one
+dns-label segment), `AUDIO_ROOT`, `AUDIO_HOST`, `SEED_DIRS` (optional,
+usually unset), `PORT` (default 8471). the service binds `127.0.0.1`
+instead of `0.0.0.0`. `VERSION` is `1.0.0`.

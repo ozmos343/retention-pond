@@ -2,7 +2,7 @@
 """tunes-add: download/tag service for the tunes player.
 
 Single-process stdlib service (ThreadingHTTPServer + worker thread).
-Endpoints on 0.0.0.0:8471. See task spec for the contract.
+Endpoints on 127.0.0.1:8471 by default. See task spec for the contract.
 """
 import difflib
 import hashlib
@@ -20,7 +20,7 @@ import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.1.2"
+VERSION = "1.0.0"
 BASE = os.path.dirname(os.path.abspath(__file__))
 QUEUE_FILE = os.path.join(BASE, "queue.json")
 LIBRARY_FILE = os.path.join(BASE, "library.json")
@@ -64,6 +64,23 @@ if os.path.exists(_env_path):
 PASSCODE_SHA256 = ENV.get("PASSCODE_SHA256", "")
 SESSION_SECRET = ENV.get("SESSION_SECRET", "unset")
 ACOUSTID_KEY = ENV.get("ACOUSTID_KEY", "")
+
+# ---------------------------------------------------------------- config
+# retention-pond 1.0.0: the la.playa-isms used to be hardcoded below;
+# they are env vars now, with the old hardcoded values as defaults, so
+# an instance with no .env change behaves identically.
+AUDIO_ROOT = ENV.get("AUDIO_ROOT", AUDIO_ROOT)
+YT_DIR = os.path.join(AUDIO_ROOT, "youtube")
+SC_DIR = os.path.join(AUDIO_ROOT, "soundcloud")
+SUNO_DIR = os.path.join(AUDIO_ROOT, "suno-added")
+AUDIO_HOST = ENV.get("AUDIO_HOST", AUDIO_HOST)
+PORT = int(ENV.get("PORT", "8471"))
+# comma-separated absolute dirs; unset (the usual case) keeps the
+# suno seed dirs above. an instance with no seed library just leaves
+# this unset and suno dedup falls back to library + active queue.
+_seed_dirs = ENV.get("SEED_DIRS", "")
+if _seed_dirs.strip():
+    SEED_DIRS = [d.strip() for d in _seed_dirs.split(",") if d.strip()]
 
 COOKIE_NAME = "tunes-add-session"
 MB_UA = "tunes-add/1.0 (oz)"
@@ -900,9 +917,31 @@ def worker_loop():
 
 
 # ---------------------------------------------------------------- HTTP
-ALLOWED_ORIGIN_RE = re.compile(
-    r"^https://(tunes\.casuconsulto.click|audio\.casuconsulto.click"
-    r"|player-phi-ochre\.vercel\.app|player-[a-z0-9-]+\.vercel\.app)$")
+# cors allowlist, from CORS_ORIGINS (comma-separated origins). an entry
+# supports a `*` glob for one dns-label segment (`*` = [a-z0-9-]+), so
+# `https://player-*.vercel.app` covers every player preview deploy.
+# the default reproduces the old hardcoded regex exactly.
+_DEFAULT_CORS_ORIGINS = [
+    "https://tunes.casuconsulto.click",
+    "https://audio.casuconsulto.click",
+    "https://player-phi-ochre.vercel.app",
+    "https://player-*.vercel.app",
+]
+
+
+def _origin_regex(origins):
+    parts = []
+    for o in origins:
+        o = o.strip()
+        if o:
+            parts.append(re.escape(o).replace(r"\*", "[a-z0-9-]+"))
+    return re.compile(r"^(" + "|".join(parts) + r")$")
+
+
+_cors_origins = ENV.get("CORS_ORIGINS", "")
+ALLOWED_ORIGIN_RE = _origin_regex(
+    [o for o in _cors_origins.split(",") if o.strip()]
+    or _DEFAULT_CORS_ORIGINS)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1265,8 +1304,8 @@ def main():
     load_state()
     for _ in range(MAX_WORKERS):
         threading.Thread(target=worker_loop, daemon=True).start()
-    srv = ThreadingHTTPServer(("0.0.0.0", 8471), Handler)
-    print("tunes-add %s listening on 0.0.0.0:8471" % VERSION, flush=True)
+    srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    print("tunes-add %s listening on 127.0.0.1:%d" % (VERSION, PORT), flush=True)
     srv.serve_forever()
 
 
