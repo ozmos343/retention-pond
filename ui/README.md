@@ -12,10 +12,18 @@ artifacts.
   type to search youtube + soundcloud), paged search with load-more per
   section, multi-select batch queue, live queue + retry, disk meter
   (30s poll), passcode gate, recently-added from the service's public
-  `/api/library.json`. the service url comes from the page's
-  `data-service` attribute and nothing else. it auto-runs on a full
-  load and exposes `window.__spaAdd` (`init` / `destroy`) for the
-  player's in-app navigation.
+  `/api/library.json`. delete buttons on the recently-added rows
+  (confirm, then `POST /api/delete`), cancel buttons on queued /
+  downloading / tagging queue rows (`POST /api/cancel`, with a
+  cancelling badge while a running job is abandoned), and done queue
+  rows play through the same anchor + player-registry path as
+  recently-added rows — the anchor markup is one shared helper
+  (`trackAnchorHtml`), and the queue list carries class `tracks` so
+  the player's delegated tap handler wires it in the embed. the
+  service url comes from the page's `data-service` attribute and
+  nothing else. it auto-runs on a full load and exposes
+  `window.__spaAdd` (`init` / `destroy`) for the player's in-app
+  navigation.
 - `add.html` — the page fragment (the `<section id="add">` + the
   recently-added `<main>`), with `{{SERVICE_URL}}`,
   `{{RECENT_COUNT}}` and the `<!-- ADD-RECENT-ROWS -->` insertion
@@ -32,9 +40,13 @@ artifacts.
   service url is the one config value: `--service` or `ADD_SERVICE_URL`,
   default `https://add.casuconsulto.click`.
 - `tests/` — jsdom checks (`node test.js`, needs jsdom: `npm install`
-  in `tests/` first). covers the dec 9 fixes (collection nouns,
-  dedup-aware header counts after load-more) plus the embed-vs-
-  standalone row rule.
+  in `tests/` first; remove `node_modules/` afterwards). covers the
+  dec 9 fixes (collection nouns, dedup-aware header counts after
+  load-more) plus the embed-vs-standalone row rule, plus the 1.1.0 ui:
+  delete (confirm gate, `/api/delete` call, row removal, error
+  display), cancel (queued gone at once, downloading shows the
+  cancelling badge until the poll drops it, error display), and done
+  queue rows playing through the shared anchor path in both modes.
 
 ## the two consumers
 
@@ -60,4 +72,5 @@ the client only uses the frozen contract (design §2.2): `GET
 /api/status` (disk meter, public), `GET /api/library.json`
 (recently-added, public), `GET /api/queue` (auth check + queue poll),
 `POST /api/login` (passcode), `GET /api/search`, `POST /api/enqueue`,
-`POST /api/retry`. it shows the service's error strings verbatim.
+`POST /api/retry`, `POST /api/delete` (library id), `POST /api/cancel`
+(job id). it shows the service's error strings verbatim.

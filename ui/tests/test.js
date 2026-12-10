@@ -21,6 +21,21 @@
 // 5. the built standalone page is self-contained: minimal header
 //    present, no reference to the player chrome (index-player.js,
 //    nowbar, /assets/style.css).
+// plus the 1.1.0 ui checks:
+// 6. delete: a confirm-gated button on every recently-added row calls
+//    POST /api/delete with the row's library id, removes the row and
+//    updates the count on success, shows the service's error string
+//    on failure, and does nothing when the confirm is dismissed.
+// 7. cancel: queued / downloading / tagging queue rows carry a cancel
+//    button calling POST /api/cancel with the job id; a cancelled job
+//    leaves the queue at once, a downloading one shows a cancelling
+//    badge until the poll drops it; a failed job keeps retry only, and
+//    a cancel error shows the service's error string.
+// 8. done queue rows play like recently-added rows: the same anchor
+//    markup (inline /track/ href + data-* in embed mode, mp3 href in
+//    standalone mode), registered with the player registry in embed
+//    mode; the queue list carries class "tracks" so the player's
+//    delegated tap handler wires it.
 const fs = require('fs');
 const path = require('path');
 const { JSDOM } = require('jsdom');
@@ -41,7 +56,7 @@ const html = `<!DOCTYPE html><html><body>
     <div id="add-selbar" hidden><span id="add-sel-count"></span><button id="add-sel-queue"></button><button id="add-sel-cancel"></button></div>
     <div id="add-status"></div>
     <div id="add-results"></div>
-    <ul id="add-queue-list"></ul>
+    <ul id="add-queue-list" class="tracks"></ul>
     <span id="add-recent-count"></span><ul id="add-recent"></ul>
   </div>
 </div></body></html>`;
@@ -61,13 +76,61 @@ const libraryFixture = [
   { id: 'suno:11111111-2222-3333-4444-555555555555', title: 'recent two', artist: 'ozmos', album: 'test', duration: 180, audio_url: 'https://audio.casuconsulto.click/suno-added/ozmos%20-%20recent%20two.mp3', cover_url: 'https://example.com/cover.jpg', added_at: '2026-12-09T09:00:00', origin_url: 'https://suno.com/song/11111111-2222-3333-4444-555555555555', source: 'suno', lyrics: '', synced_lyrics: '' },
 ];
 
-function makeFetch() {
+// the queue the service returns: one of each status. the done job's
+// origin id (abc123) matches libraryFixture[0], so its row should get
+// the same play anchor as a recently-added row.
+function queueFixture() {
+  return [
+    { job_id: 'job-queued', source: 'youtube', origin_id: 'q1', title: 'queued track', origin_url: 'https://youtube.com/watch?v=q1', album: '', status: 'queued', error: null, added_at: '2026-12-09T10:00:00', finished_at: null, tag_source: null },
+    { job_id: 'job-downloading', source: 'youtube', origin_id: 'dl1', title: 'downloading track', origin_url: 'https://youtube.com/watch?v=dl1', album: '', status: 'downloading', error: null, added_at: '2026-12-09T10:00:00', finished_at: null, tag_source: null },
+    { job_id: 'job-done', source: 'youtube', origin_id: 'abc123', title: 'recent one', origin_url: 'https://youtube.com/watch?v=abc123', album: '', status: 'done', error: null, added_at: '2026-12-09T10:00:00', finished_at: '2026-12-09T10:01:00', tag_source: null },
+    { job_id: 'job-failed', source: 'youtube', origin_id: 'f1', title: 'failed track', origin_url: 'https://youtube.com/watch?v=f1', album: '', status: 'failed', error: 'boom', added_at: '2026-12-09T10:00:00', finished_at: '2026-12-09T10:01:00', tag_source: null },
+  ];
+}
+
+// mock is per-dom: { queue, calls, deleteResp, cancelOverride }.
+// deleteResp / cancelOverride are optional functions taking the
+// parsed body and returning { status, body }; without them the mock
+// mirrors the service: delete succeeds for any id, cancel drops
+// queued/failed jobs at once, flags downloading/tagging ones
+// "cancelling", and refuses done jobs with 400.
+function makeFetch(mock) {
+  mock = mock || {};
+  if (!mock.queue) mock.queue = [];
+  if (!mock.calls) mock.calls = [];
   return async (url, opts) => {
     const u = String(url);
     const ok = (body, status = 200) => ({ ok: status < 300, status, json: async () => body });
     if (u.includes('/api/status')) return ok({ disk: { total_bytes: 30000000000, free_bytes: 13000000000 } });
     if (u.includes('/api/library.json')) return ok(libraryFixture);
-    if (u.includes('/api/queue')) return ok({ jobs: [] });
+    if (u.includes('/api/queue')) return ok({ jobs: mock.queue });
+    if (u.includes('/api/delete') && opts && opts.method === 'POST') {
+      const body = JSON.parse(opts.body || '{}');
+      mock.calls.push({ path: '/api/delete', body });
+      if (mock.deleteResp) {
+        const r = mock.deleteResp(body);
+        return ok(r.body, r.status);
+      }
+      return ok({ ok: true, id: body.id, deleted: [] });
+    }
+    if (u.includes('/api/cancel') && opts && opts.method === 'POST') {
+      const body = JSON.parse(opts.body || '{}');
+      mock.calls.push({ path: '/api/cancel', body });
+      if (mock.cancelOverride) {
+        const r = mock.cancelOverride(body);
+        return ok(r.body, r.status);
+      }
+      const job = mock.queue.find(j => j.job_id === body.job_id);
+      if (!job) return ok({ error: 'job not found' }, 404);
+      if (job.status === 'queued' || job.status === 'failed') {
+        mock.queue = mock.queue.filter(j => j.job_id !== body.job_id);
+        return ok({ ok: true, status: 'cancelled' });
+      }
+      if (job.status === 'downloading' || job.status === 'tagging') {
+        return ok({ ok: true, status: 'cancelling' });
+      }
+      return ok({ error: 'job already ' + job.status }, 400);
+    }
     if (u.includes('/api/search')) {
       const q = new URL(u);
       const source = q.searchParams.get('source');
@@ -101,7 +164,8 @@ function check(name, got, want) {
 (async () => {
   // ---- player-embed mode: the row registry exists -----------------------
   const dom = new JSDOM(html, { url: 'https://tunes.casuconsulto.click/add/', runScripts: 'dangerously' });
-  dom.window.fetch = makeFetch();
+  const mock1 = {};
+  dom.window.fetch = makeFetch(mock1);
   dom.window.__playerRegisterRows = function () {}; // the player is present
   dom.window.eval(addJs);
   await tick(100); // init: checkAuth -> showMain, refreshLibrary
@@ -145,11 +209,38 @@ function check(name, got, want) {
   check('embed recent row 2 href', embedRows[1].getAttribute('href'), '/track/suno-11111111-2222-3333-4444-555555555555/');
   check('embed recent row 1 data-url', embedRows[0].getAttribute('data-url'), libraryFixture[0].audio_url);
   check('embed recent count', doc.getElementById('add-recent-count').textContent, '(2 tracks)');
+
+  // check 6: delete on recently-added rows (embed mode)
+  const delCalls = () => mock1.calls.filter(c => c.path === '/api/delete');
+  const delBtns = () => [...doc.querySelectorAll('#add-recent .r-del')];
+  check('delete button on every recent row', delBtns().length, 2);
+  check('delete button carries the library id', delBtns()[0].getAttribute('data-id'), 'yt:abc123');
+  dom.window.confirm = () => true;
+  delBtns()[0].click();
+  await tick(100);
+  check('delete calls /api/delete with the row id', JSON.stringify(delCalls().map(c => c.body)), JSON.stringify([{ id: 'yt:abc123' }]));
+  check('delete removes the row', doc.querySelectorAll('#add-recent a.t').length, 1);
+  check('delete updates the count', doc.getElementById('add-recent-count').textContent, '(1 track)');
+  check('delete reports success', status(), 'deleted recent one.');
+  // a dismissed confirm does nothing.
+  dom.window.confirm = () => false;
+  delBtns()[0].click();
+  await tick(100);
+  check('dismissed confirm makes no call', delCalls().length, 1);
+  check('dismissed confirm keeps the row', doc.querySelectorAll('#add-recent a.t').length, 1);
+  // a service error keeps the row and shows the error verbatim.
+  mock1.deleteResp = () => ({ status: 404, body: { error: 'not in library' } });
+  dom.window.confirm = () => true;
+  delBtns()[0].click();
+  await tick(100);
+  check('failed delete keeps the row', doc.querySelectorAll('#add-recent a.t').length, 1);
+  check('failed delete shows the service error', status(), 'not in library');
   dom.window.__spaAdd.destroy();
 
   // ---- standalone mode: no registry, rows link to the mp3s --------------
   const dom2 = new JSDOM(html, { url: 'https://tunes-add-page.vercel.app/', runScripts: 'dangerously' });
-  dom2.window.fetch = makeFetch();
+  const mock2 = {};
+  dom2.window.fetch = makeFetch(mock2);
   // no __playerRegisterRows here, on purpose
   dom2.window.eval(addJs);
   await tick(100);
@@ -162,6 +253,83 @@ function check(name, got, want) {
   check('standalone recent count', doc2.getElementById('add-recent-count').textContent, '(2 tracks)');
   dom2.window.__spaAdd.destroy();
 
+  // ---- queue actions: cancel + done-row play, embed mode ----------------
+  const mock3 = { queue: queueFixture() };
+  const dom3 = new JSDOM(html, { url: 'https://tunes.casuconsulto.click/add/', runScripts: 'dangerously' });
+  dom3.window.fetch = makeFetch(mock3);
+  const registerCalls = [];
+  dom3.window.__playerRegisterRows = function (container) { registerCalls.push(container.id); };
+  dom3.window.confirm = () => true;
+  dom3.window.eval(addJs);
+  await tick(100);
+  const doc3 = dom3.window.document;
+  const status3 = () => doc3.getElementById('add-status').textContent;
+  const qRows3 = () => [...doc3.querySelectorAll('#add-queue-list > li')];
+  const rowFor3 = (text) => qRows3().find(li => li.textContent.includes(text));
+  check('queue list has the tracks class', doc3.getElementById('add-queue-list').classList.contains('tracks'), true);
+  check('queue row count', qRows3().length, 4);
+  check('queued row has a cancel button', !!rowFor3('queued track').querySelector('button.q-cancel'), true);
+  check('downloading row has a cancel button', !!rowFor3('downloading track').querySelector('button.q-cancel'), true);
+  check('failed row keeps retry', rowFor3('failed track').querySelector('button').textContent, 'retry');
+  check('failed row has no cancel button', rowFor3('failed track').querySelector('button.q-cancel'), null);
+  check('done row has no cancel button', rowFor3('recent one').querySelector('button.q-cancel'), null);
+  // check 8, embed: the done row plays inline like a recently-added row.
+  const doneA3 = rowFor3('recent one').querySelector('a.t');
+  check('done row anchor href (embed)', doneA3.getAttribute('href'), '/track/yt-abc123/');
+  check('done row anchor data-url', doneA3.getAttribute('data-url'), libraryFixture[0].audio_url);
+  check('queue list registered with the player', registerCalls.includes('add-queue-list'), true);
+  // a cancel error shows the service's error string and keeps the row.
+  mock3.cancelOverride = () => ({ status: 404, body: { error: 'job not found' } });
+  rowFor3('queued track').querySelector('button.q-cancel').click();
+  await tick(100);
+  check('failed cancel shows the service error', status3(), 'job not found');
+  check('failed cancel keeps the row', !!rowFor3('queued track'), true);
+  check('failed cancel re-enables the button', rowFor3('queued track').querySelector('button.q-cancel').disabled, false);
+  // cancel the queued job: gone at once.
+  mock3.cancelOverride = null;
+  rowFor3('queued track').querySelector('button.q-cancel').click();
+  await tick(100);
+  check('cancel calls /api/cancel with the job id', JSON.stringify(mock3.calls.filter(c => c.path === '/api/cancel').map(c => c.body)), JSON.stringify([{ job_id: 'job-queued' }, { job_id: 'job-queued' }]));
+  check('cancelled queued job leaves the queue', rowFor3('queued track'), undefined);
+  check('queue row count after cancel', qRows3().length, 3);
+  // cancel the downloading job: cancelling badge, then gone on the poll.
+  rowFor3('downloading track').querySelector('button.q-cancel').click();
+  await tick(100);
+  check('cancelling job shows the badge', rowFor3('downloading track').querySelector('.st').textContent, 'cancelling');
+  check('cancelling button is disabled', rowFor3('downloading track').querySelector('button.q-cancel').disabled, true);
+  mock3.queue = mock3.queue.filter(j => j.job_id !== 'job-downloading'); // the worker abandons it
+  await tick(2100); // the next 2s poll drops the row
+  check('abandoned job leaves the queue on the poll', rowFor3('downloading track'), undefined);
+  dom3.window.__spaAdd.destroy();
+
+  // ---- queue actions + delete, standalone mode --------------------------
+  const mock4 = { queue: queueFixture() };
+  const dom4 = new JSDOM(html, { url: 'https://tunes-add-page.vercel.app/', runScripts: 'dangerously' });
+  dom4.window.fetch = makeFetch(mock4);
+  dom4.window.confirm = () => true;
+  dom4.window.eval(addJs);
+  await tick(100);
+  const doc4 = dom4.window.document;
+  const qRows4 = () => [...doc4.querySelectorAll('#add-queue-list > li')];
+  const rowFor4 = (text) => qRows4().find(li => li.textContent.includes(text));
+  // check 8, standalone: the done row links straight to the mp3.
+  const doneA4 = rowFor4('recent one').querySelector('a.t');
+  check('done row anchor href (standalone)', doneA4.getAttribute('href'), libraryFixture[0].audio_url);
+  check('done row anchor has no data-url (standalone)', doneA4.getAttribute('data-url'), null);
+  check('standalone queued row has a cancel button', !!rowFor4('queued track').querySelector('button.q-cancel'), true);
+  rowFor4('queued track').querySelector('button.q-cancel').click();
+  await tick(100);
+  check('standalone cancel removes the row', rowFor4('queued track'), undefined);
+  // check 6, standalone: delete works the same way.
+  const delBtns4 = () => [...doc4.querySelectorAll('#add-recent .r-del')];
+  check('standalone delete button on every recent row', delBtns4().length, 2);
+  delBtns4()[0].click();
+  await tick(100);
+  check('standalone delete calls /api/delete with the row id', JSON.stringify(mock4.calls.filter(c => c.path === '/api/delete').map(c => c.body)), JSON.stringify([{ id: 'yt:abc123' }]));
+  check('standalone delete removes the row', doc4.querySelectorAll('#add-recent a.t').length, 1);
+  check('standalone delete updates the count', doc4.getElementById('add-recent-count').textContent, '(1 track)');
+  dom4.window.__spaAdd.destroy();
+
   // ---- the built standalone page is self-contained ----------------------
   if (fs.existsSync(standalonePath)) {
     const page = fs.readFileSync(standalonePath, 'utf8');
@@ -173,6 +341,7 @@ function check(name, got, want) {
     check('standalone page has no player now-bar', page.includes('nowbar'), false);
     check('standalone page has no player stylesheet', page.includes('/assets/style.css'), false);
     check('standalone page has no player chrome', page.includes('player_chrome'), false);
+    check('standalone page queue list has the tracks class', page.includes('id="add-queue-list" class="tracks"'), true);
   } else {
     console.log('SKIP standalone page checks — no built page at', standalonePath, '(run ui/build-standalone.py first)');
   }

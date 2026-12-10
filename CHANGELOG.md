@@ -35,6 +35,26 @@ running ones. additive only — no existing endpoint changes behaviour.
   body first; the responses are unchanged. regression test
   `test_m_unauth_post_does_not_poison_keepalive` reuses one
   connection for 401 POST + 200 GET, twice.
+- ui (same day, client only — no service change): recently-added
+  rows get a delete button (native confirm, `POST /api/delete` with
+  the row's library id; the row leaves the list and the count updates
+  on success, the service's error string shows on failure);
+  queued / downloading / tagging queue rows get a cancel button
+  (`POST /api/cancel`; a cancelled job leaves the queue at once, a
+  downloading one shows a cancelling badge until the worker drops it);
+  done queue rows play through the same anchor + player-registry path
+  as recently-added rows (inline in the embed, mp3 link standalone) —
+  the anchor markup is one shared helper, and the queue list carries
+  class `tracks` so the player's delegated tap handler wires it in the
+  embed. `ui/add.css` gains the button rules + a cancelling badge;
+  la.playa's `build.py` CSS keeps its own copy of the `#add-*` rules,
+  so those rules need copying there too for the embed to match (player
+  repo, not touched here). the embedded surface picks the client up on
+  the next cron rebuild (`sync_add_ui()`); the standalone page is
+  redeployed from `ui/build-standalone.py` into
+  `media-downloader/retention-pond-page` (vercel project
+  `retention-pond-page`). `ui/tests/test.js` covers all three ui
+  changes in both modes (63 checks).
 
 ## 1.0.1 — 2026-12-09
 
