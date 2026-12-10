@@ -20,7 +20,7 @@ import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 BASE = os.path.dirname(os.path.abspath(__file__))
 QUEUE_FILE = os.path.join(BASE, "queue.json")
 LIBRARY_FILE = os.path.join(BASE, "library.json")
@@ -619,6 +619,41 @@ def find_job(job_id):
     return None
 
 
+class _Cancelled(Exception):
+    """Raised inside process_job when /api/cancel flagged the job."""
+
+
+def job_cancelled(job_id):
+    """Live check: has /api/cancel flagged this job? Reads the queue,
+    not the snapshot process_job was handed, so a cancel that lands
+    mid-download is seen at the next phase boundary."""
+    with state_lock:
+        for j in queue:
+            if j["job_id"] == job_id:
+                return bool(j.get("cancelled"))
+    return False
+
+
+def _check_cancelled(job_id):
+    if job_cancelled(job_id):
+        raise _Cancelled(job_id)
+
+
+def _remove_partial_files(source, origin_id):
+    """Delete the mp3/jpg for one origin id, if present. Used by the
+    failure path and the cancellation path alike: a job that never
+    finished must not leave a partial file behind."""
+    try:
+        subdir = {"youtube": YT_DIR, "soundcloud": SC_DIR,
+                  "suno": SUNO_DIR}[source]
+        for fn in os.listdir(subdir):
+            if fn.endswith("[" + origin_id + "].mp3") or \
+               fn.endswith("[" + origin_id + "].jpg"):
+                os.unlink(os.path.join(subdir, fn))
+    except Exception:
+        pass
+
+
 def fetch_cover(thumb, subdir, stem, tmpdir, source):
     """Download cover art to <stem>.jpg; return (cover_url, jpg_path)."""
     if not thumb:
@@ -651,6 +686,7 @@ def process_job(job):
     tmpdir = os.path.join(TMP_DIR, job_id)
     try:
         set_job(job_id, status="downloading")
+        _check_cancelled(job_id)
         os.makedirs(tmpdir, exist_ok=True)
         lyrics_plain = ""
         lyrics_synced = ""
@@ -724,6 +760,10 @@ def process_job(job):
                 print("rate-limit: yt-dlp download 429, sleeping %.1fs "
                       "(attempt %d/3)" % (wait, attempt + 1), flush=True)
                 time.sleep(wait)
+            # the download phase is over; a cancel that landed while
+            # yt-dlp was running aborts here, before any failure
+            # handling turns it into a failed job instead.
+            _check_cancelled(job_id)
             if p.returncode != 0:
                 err = (p.stderr or p.stdout or "yt-dlp failed").strip().splitlines()
                 raise RuntimeError("download failed: " + (err[-1][:200] if err else "unknown"))
@@ -780,6 +820,9 @@ def process_job(job):
                                               source)
 
         # 5. tagging: native -> fingerprint (if key) -> MB search
+        # a cancel that landed during download/ffmpeg aborts here,
+        # before any tagging work or library write.
+        _check_cancelled(job_id)
         set_job(job_id, status="tagging")
         tag_source = "native"
         tags = {"artist": artist, "title": title, "album": album,
@@ -869,25 +912,29 @@ def process_job(job):
             "lyrics": lyrics_plain,
             "synced_lyrics": lyrics_synced,
         }
+        # last gate: a cancel that landed during tagging must not
+        # leave a finished entry behind.
+        _check_cancelled(job_id)
         with state_lock:
             if not any(e["id"] == entry["id"] for e in library):
                 library.append(entry)
         save_library()
         set_job(job_id, status="done", finished_at=now_iso(),
                 tag_source=tag_source)
+    except _Cancelled:
+        # cancelled: drop the job from the queue entirely and delete
+        # any partial output, same as the failure path. the tmpdir
+        # goes away in the finally below.
+        with state_lock:
+            queue[:] = [j for j in queue if j["job_id"] != job_id]
+        save_queue()
+        _remove_partial_files(source, origin_id)
+        print("cancelled: job %s abandoned" % job_id, flush=True)
     except Exception as e:
         set_job(job_id, status="failed", error=str(e)[:300],
                 finished_at=now_iso())
         # clean partial output: remove mp3/jpg for this origin id
-        try:
-            subdir = {"youtube": YT_DIR, "soundcloud": SC_DIR,
-                      "suno": SUNO_DIR}[source]
-            for fn in os.listdir(subdir):
-                if fn.endswith("[" + origin_id + "].mp3") or \
-                   fn.endswith("[" + origin_id + "].jpg"):
-                    os.unlink(os.path.join(subdir, fn))
-        except Exception:
-            pass
+        _remove_partial_files(source, origin_id)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -1061,6 +1108,14 @@ class Handler(BaseHTTPRequestHandler):
             if not self._require_auth():
                 return
             return self._retry()
+        if path == "/api/delete":
+            if not self._require_auth():
+                return
+            return self._delete()
+        if path == "/api/cancel":
+            if not self._require_auth():
+                return
+            return self._cancel()
         self._json(404, {"error": "not found"})
 
     def _status(self):
@@ -1294,6 +1349,97 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "only failed jobs can be retried"})
         set_job(job_id, status="queued", error=None, finished_at=None)
         self._json(200, {"ok": True})
+
+    def _entry_file(self, url):
+        """Resolve a stored audio/cover URL to a disk path inside the
+        audio dir. The URL comes from the library entry, never from the
+        client — but it is still validated: known prefix, plain
+        basename, inside the expected subdir. Returns the path, or
+        None when the URL does not resolve to a service file."""
+        if not url:
+            return None
+        try:
+            path = urllib.parse.urlparse(url).path
+        except Exception:
+            return None
+        prefix_dirs = {"/youtube/": YT_DIR, "/soundcloud/": SC_DIR,
+                       "/suno-added/": SUNO_DIR}
+        for prefix, subdir in prefix_dirs.items():
+            if path.startswith(prefix):
+                name = urllib.parse.unquote(path[len(prefix):])
+                if not name or "/" in name or name in (".", ".."):
+                    return None
+                full = os.path.join(subdir, name)
+                try:
+                    if os.path.commonpath([full, subdir]) != subdir:
+                        return None
+                except ValueError:
+                    return None
+                return full
+        return None
+
+    def _delete(self):
+        data = self._body()
+        lib_id = data.get("id")
+        if not lib_id:
+            return self._json(400, {"error": "missing id"})
+        with state_lock:
+            entry = None
+            for e in library:
+                if e.get("id") == lib_id:
+                    entry = dict(e)
+                    break
+        if entry is None:
+            # seed tracks are never in library.json, so this also
+            # guards them: only service-library downloads are deletable.
+            return self._json(404, {"error": "not in library"})
+        mp3_path = self._entry_file(entry.get("audio_url"))
+        if mp3_path is None:
+            return self._json(500, {"error": "cannot resolve audio file "
+                                            "location; entry left alone"})
+        jpg_path = self._entry_file(entry.get("cover_url"))
+        deleted = []
+        for p in (mp3_path, jpg_path):
+            if p and os.path.exists(p):
+                try:
+                    os.unlink(p)
+                    deleted.append(os.path.basename(p))
+                except OSError:
+                    pass
+        with state_lock:
+            library[:] = [e for e in library if e.get("id") != lib_id]
+        save_library()
+        self._json(200, {"ok": True, "id": lib_id, "deleted": deleted})
+
+    def _cancel(self):
+        data = self._body()
+        job_id = data.get("job_id")
+        if not job_id:
+            return self._json(400, {"error": "missing job_id"})
+        with state_lock:
+            found = None
+            for j in queue:
+                if j["job_id"] == job_id:
+                    found = dict(j)
+                    break
+        if found is None:
+            return self._json(404, {"error": "job not found"})
+        status = found.get("status")
+        if status in ("queued", "failed"):
+            # nothing is running yet (or it already failed): drop it
+            # now. failed jobs clear this way too, no separate flow.
+            with state_lock:
+                queue[:] = [j for j in queue if j["job_id"] != job_id]
+            save_queue()
+            return self._json(200, {"ok": True, "status": "cancelled"})
+        if status in ("downloading", "tagging"):
+            # a worker owns this job: flag it and let the worker
+            # abandon it at the next phase check (it removes the job
+            # and deletes any partial file). idempotent.
+            set_job(job_id, cancelled=True)
+            return self._json(200, {"ok": True, "status": "cancelling"})
+        # anything else (done) cannot be cancelled.
+        return self._json(400, {"error": "job already %s" % status})
 
 
 def main():
