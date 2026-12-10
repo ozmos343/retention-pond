@@ -1,0 +1,17 @@
+# caddy snippet for tunes-add — extracted verbatim from the live
+# /etc/caddy/Caddyfile on ec2 54.204.96.124, 2026-12-09.
+# two blocks, two jobs:
+#   add.<domain>    reverse-proxies the service (port 8471)
+#   audio.<domain>  serves the finished mp3s / cover art as plain files
+# replace the domains and /home/ubuntu paths with your own.
+# do not paste this whole file into a Caddyfile that already has other
+# sites — add only the two blocks below, and leave other blocks alone.
+
+add.casuconsulto.click {
+	reverse_proxy 127.0.0.1:8471
+}
+
+audio.casuconsulto.click {
+	root * /home/ubuntu/music-audio
+	file_server
+}

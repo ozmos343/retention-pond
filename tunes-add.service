@@ -1,0 +1,14 @@
+[Unit]
+Description=tunes-add download/tag service for the tunes player
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/tunes-add
+ExecStart=/home/ubuntu/tunes-add/venv/bin/python /home/ubuntu/tunes-add/app.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

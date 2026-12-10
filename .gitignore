@@ -1,0 +1,11 @@
+# secrets + per-instance state — never in the repo
+.env
+cookies.txt
+queue.json
+library.json
+
+# runtime
+venv/
+__pycache__/
+tmp/
+*.bak
