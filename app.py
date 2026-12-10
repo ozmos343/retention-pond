@@ -1027,6 +1027,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def _require_auth(self):
         if not authed(self):
+            # drain the body first: an unread body poisons the
+            # keep-alive connection (caddy reuses backend connections,
+            # so the leftover bytes get parsed as the next request
+            # line and that request 501s). the response is still 401.
+            self._body()
             self._json(401, {"error": "unauthorized"})
             return False
         return True
@@ -1116,6 +1121,9 @@ class Handler(BaseHTTPRequestHandler):
             if not self._require_auth():
                 return
             return self._cancel()
+        # unknown path: drain the body for the same keep-alive reason
+        # as _require_auth (an unread body poisons the connection).
+        self._body()
         self._json(404, {"error": "not found"})
 
     def _status(self):

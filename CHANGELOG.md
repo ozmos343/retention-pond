@@ -27,6 +27,14 @@ running ones. additive only — no existing endpoint changes behaviour.
   endpoints unauthenticated. also fixes `_free_port` in both test
   files (bind port 0 — the fixed probe port failed with EADDRINUSE
   while the previous run's socket was still in TIME_WAIT).
+- keep-alive fix (found by the live 401 probe, pre-existing, not a
+  1.1.0 regression): an unauthenticated POST returned 401 without
+  draining the request body, so the leftover bytes were parsed as
+  the next request line on the reused backend connection and that
+  request 501d. `_require_auth` and the POST 404 path now drain the
+  body first; the responses are unchanged. regression test
+  `test_m_unauth_post_does_not_poison_keepalive` reuses one
+  connection for 401 POST + 200 GET, twice.
 
 ## 1.0.1 — 2026-12-09
 

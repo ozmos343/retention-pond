@@ -327,6 +327,39 @@ class DeleteCancelTest(unittest.TestCase):
         status, _, _ = self._post("/api/cancel", {})
         self.assertEqual(status, 400)
 
+    def test_m_unauth_post_does_not_poison_keepalive(self):
+        # an unauthenticated POST returns 401 without the handler
+        # ever needing the body — but the body must still be drained,
+        # or the leftover bytes get parsed as the next request line
+        # on the keep-alive connection and that request 501s (seen
+        # live Dec 9 behind caddy, which reuses backend connections).
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", self.port,
+                                          timeout=10)
+        try:
+            conn.request("POST", "/api/delete",
+                         body=json.dumps({"id": "yt:nope"}),
+                         headers={"Content-Type": "application/json"})
+            r = conn.getresponse()
+            self.assertEqual(r.status, 401)
+            r.read()
+            conn.request("GET", "/api/status")
+            r = conn.getresponse()
+            self.assertEqual(r.status, 200)
+            r.read()
+            conn.request("POST", "/api/cancel",
+                         body=json.dumps({"job_id": "nope"}),
+                         headers={"Content-Type": "application/json"})
+            r = conn.getresponse()
+            self.assertEqual(r.status, 401)
+            r.read()
+            conn.request("GET", "/api/status")
+            r = conn.getresponse()
+            self.assertEqual(r.status, 200)
+            r.read()
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
