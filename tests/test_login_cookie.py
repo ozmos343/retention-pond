@@ -23,13 +23,15 @@ import urllib.error
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEST_PASSCODE = "test-passcode-only-for-tests"
-TEST_PORT = 18471
 
 
 def _free_port():
+    # bind port 0: the kernel hands out a genuinely free port. binding
+    # a fixed probe port fails while the previous run's socket is
+    # still in TIME_WAIT (the probe socket has no SO_REUSEADDR).
     with socket.socket() as s:
-        s.bind(("127.0.0.1", TEST_PORT))
-        return TEST_PORT
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 class LoginCookieTest(unittest.TestCase):
