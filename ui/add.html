@@ -56,7 +56,15 @@
      the embed. the standalone page has no player, so the class only
      affects which CSS rules apply there. -->
 <ul id="add-queue-list" class="tracks"></ul>
+<button id="add-clear-done" type="button" hidden>clear done</button>
 <p class="sub">the queue is the box's own — it keeps downloading even if you close this page.</p>
+<h2>download history</h2>
+<!-- class="tracks": same as the queue list — the player's tap
+     handler is delegated per ul.tracks, so history rows with a play
+     anchor play inline in the embed. rows for tracks deleted from
+     the library carry no play control (see add.js, refreshHistory). -->
+<ul id="add-history-list" class="tracks"></ul>
+<p class="sub">done downloads move here an hour after they finish — or right away with clear done above.</p>
 </div>
 </section>
 <main>

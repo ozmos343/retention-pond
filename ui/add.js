@@ -26,7 +26,12 @@
 // class "tracks" so the player's delegated tap handler wires it.
 // recently-added rows also carry a delete button (confirm, then
 // POST /api/delete) and queued/downloading/tagging rows a cancel
-// button (POST /api/cancel) — both surfaces, same code.
+// button (POST /api/cancel) — both surfaces, same code. done jobs
+// leave the queue after ~1h into a download-history list (GET
+// /api/history), with a "clear done" button that moves them there at
+// once (POST /api/clear-done) — history rows play through the same
+// anchor path, or carry no play control when the track was deleted
+// from the library.
 (function () {
   var currentDestroy = null;
   function initAdd() {
@@ -52,6 +57,8 @@
   var statusEl = document.getElementById('add-status');
   var resultsEl = document.getElementById('add-results');
   var queueEl = document.getElementById('add-queue-list');
+  var clearDoneBtn = document.getElementById('add-clear-done');
+  var historyEl = document.getElementById('add-history-list');
 
   var authed = false;
   var queueTimer = null;
@@ -105,6 +112,7 @@
     if (passErr) passErr.hidden = true;
     if (mainEl) mainEl.hidden = false;
     refreshQueue();
+    refreshHistory();
     if (!queueTimer) queueTimer = setInterval(refreshQueue, 2000);
   }
   function checkAuth() {
@@ -634,6 +642,11 @@
       }
       updateRecentCount();
       if (window.__playerRegisterRows) window.__playerRegisterRows(recentEl);
+      // the library is what makes a history row playable: a history
+      // entry whose track is still in the library gets the play
+      // anchor, a deleted one gets none — so re-render history once
+      // the library lands (and on every later library refresh).
+      refreshHistory();
     }).catch(function () {
       /* leave the build-time snapshot in place */
     });
@@ -692,6 +705,87 @@
     });
   }
 
+  // ---- download history -------------------------------------------------
+  // done jobs leave the active queue after ~1h (the service sweeps
+  // them on queue read) into GET /api/history, newest first. rows
+  // play through the same shared anchor as done queue rows — looked
+  // up in the library by source + origin id, exactly like a done
+  // queue row. if the track was later deleted from the library the
+  // entry has nothing to resolve to, so the row is a plain name with
+  // no play control rather than a link to a dead file.
+  function refreshHistory() {
+    if (!authed || !historyEl) return;
+    svc('/api/history').then(function (r) {
+      if (r.status === 401) { showPass(); throw new Error('auth'); }
+      return r.json();
+    }).then(function (d) {
+      var jobs = Array.isArray(d) ? d : [];
+      historyEl.innerHTML = '';
+      if (!jobs.length) {
+        var li0 = document.createElement('li');
+        li0.innerHTML = '<span class="sub">no finished downloads yet — done jobs move here an hour after they finish.</span>';
+        historyEl.appendChild(li0);
+        return;
+      }
+      jobs.forEach(function (job) {
+        var li = document.createElement('li');
+        li.setAttribute('data-title', ((job.title || '') + ' ' + (job.source || '')).toLowerCase());
+        var entry = libraryById[libIdFor(job)];
+        if (entry) {
+          var tmp = document.createElement('div');
+          tmp.innerHTML = trackAnchorHtml(entry);
+          li.appendChild(tmp.firstChild);
+        } else {
+          var name = document.createElement('span');
+          name.style.flex = '1';
+          name.style.minWidth = '0';
+          name.textContent = (job.title || job.origin_id || job.job_id) + ' · ' + (job.source || '');
+          li.appendChild(name);
+        }
+        var st = document.createElement('span');
+        st.className = 'st done';
+        st.textContent = 'done';
+        li.appendChild(st);
+        historyEl.appendChild(li);
+      });
+      if (window.__playerRegisterRows) window.__playerRegisterRows(historyEl);
+    }).catch(function (e) {
+      if (e && e.message === 'auth') return;
+      /* history poll is best-effort; the disk poll reports outages */
+    });
+  }
+  // "clear done": moves every done job in the active queue to history
+  // now, whatever its age. on success the done rows leave the queue
+  // (and appear in history) without a reload; on failure the
+  // service's error string shows verbatim and the rows stay.
+  if (clearDoneBtn) clearDoneBtn.addEventListener('click', function () {
+    if (!authed) return;
+    clearDoneBtn.disabled = true;
+    svc('/api/clear-done', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    }).then(function (r) {
+      if (r.status === 401) { showPass(); throw new Error('auth'); }
+      return r.json().then(function (d) { return { status: r.status, body: d }; });
+    }).then(function (res) {
+      clearDoneBtn.disabled = false;
+      var d = res.body || {};
+      if (d.error) {
+        setStatus(d.error);
+        return;
+      }
+      var n = d.moved || 0;
+      setStatus('moved ' + n + ' done to history.');
+      refreshQueue();
+      refreshHistory();
+    }).catch(function (e) {
+      if (e && e.message === 'auth') return;
+      clearDoneBtn.disabled = false;
+      setStatus('could not clear done — try again.');
+    });
+  });
+
   // ---- download queue ---------------------------------------------------
   // jobs flagged for abandonment keep a "cancelling" badge across the
   // 2s re-renders until the worker drops them from the queue.
@@ -734,6 +828,8 @@
       jobs.forEach(function (j) { if (j.status === 'done') done += 1; });
       if (lastDone !== -1 && done !== lastDone) refreshLibrary();
       lastDone = done;
+      // "clear done" only makes sense while done rows exist.
+      if (clearDoneBtn) clearDoneBtn.hidden = done === 0;
       queueEl.innerHTML = '';
       if (!jobs.length) {
         var li0 = document.createElement('li');

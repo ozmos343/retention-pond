@@ -82,7 +82,8 @@ running ones. additive only — no existing endpoint changes behaviour.
   redeployed from `ui/build-standalone.py` into
   `media-downloader/retention-pond-page` (vercel project
   `retention-pond-page`). `ui/tests/test.js` covers all three ui
-  changes in both modes (63 checks).
+  changes in both modes (63 checks), plus the history section and
+  clear-done in both modes (88 checks total).
 
 ## 1.0.1 — 2026-12-09
 

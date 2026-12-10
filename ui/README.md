@@ -19,7 +19,14 @@ artifacts.
   rows play through the same anchor + player-registry path as
   recently-added rows — the anchor markup is one shared helper
   (`trackAnchorHtml`), and the queue list carries class `tracks` so
-  the player's delegated tap handler wires it in the embed. the
+  the player's delegated tap handler wires it in the embed. done jobs
+  leave the queue after ~1h into a download-history section
+  (`GET /api/history`, newest first; rows play through the same shared
+  anchor, or carry no play control when the track was deleted from the
+  library) with a "clear done" button on the queue, visible while done
+  rows exist (`POST /api/clear-done` — done rows leave the queue and
+  appear in history without a reload; the service's error string shows
+  verbatim on failure). the
   service url comes from the page's `data-service` attribute and
   nothing else. it auto-runs on a full load and exposes
   `window.__spaAdd` (`init` / `destroy`) for the player's in-app
@@ -46,7 +53,14 @@ artifacts.
   delete (confirm gate, `/api/delete` call, row removal, error
   display), cancel (queued gone at once, downloading shows the
   cancelling badge until the poll drops it, error display), and done
-  queue rows playing through the shared anchor path in both modes.
+  queue rows playing through the shared anchor path in both modes,
+  plus the download-history section (rows play through the shared
+  anchor, deleted-track rows carry no play control) and clear-done
+  (calls the endpoint, moves rows to history, hides with no done
+  rows left, error display). pass the built standalone page as the
+  second argument (`node test.js ../add.js <path>/index.html`) to run
+  the built-page checks too — the default path is stale and they
+  otherwise skip.
 
 ## the two consumers
 
@@ -73,4 +87,6 @@ the client only uses the frozen contract (design §2.2): `GET
 (recently-added, public), `GET /api/queue` (auth check + queue poll),
 `POST /api/login` (passcode), `GET /api/search`, `POST /api/enqueue`,
 `POST /api/retry`, `POST /api/delete` (library id), `POST /api/cancel`
-(job id). it shows the service's error strings verbatim.
+(job id), `GET /api/history` (download history, newest first),
+`POST /api/clear-done` (move all done jobs to history now). it shows
+the service's error strings verbatim.

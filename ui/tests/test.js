@@ -36,6 +36,14 @@
 //    standalone mode), registered with the player registry in embed
 //    mode; the queue list carries class "tracks" so the player's
 //    delegated tap handler wires it.
+// plus the 1.1.0 history checks:
+// 9. history: the download-history section renders GET /api/history
+//    newest first, each row playing through the same anchor path as
+//    done queue rows; a row whose track was deleted from the library
+//    carries no play control. "clear done" (visible only while done
+//    rows exist) calls POST /api/clear-done, the done rows leave the
+//    queue and appear in history without a reload, and a service
+//    error shows verbatim with the rows kept.
 const fs = require('fs');
 const path = require('path');
 const { JSDOM } = require('jsdom');
@@ -57,6 +65,8 @@ const html = `<!DOCTYPE html><html><body>
     <div id="add-status"></div>
     <div id="add-results"></div>
     <ul id="add-queue-list" class="tracks"></ul>
+    <button id="add-clear-done" hidden>clear done</button>
+    <ul id="add-history-list" class="tracks"></ul>
     <span id="add-recent-count"></span><ul id="add-recent"></ul>
   </div>
 </div></body></html>`;
@@ -88,15 +98,29 @@ function queueFixture() {
   ];
 }
 
-// mock is per-dom: { queue, calls, deleteResp, cancelOverride }.
-// deleteResp / cancelOverride are optional functions taking the
-// parsed body and returning { status, body }; without them the mock
-// mirrors the service: delete succeeds for any id, cancel drops
-// queued/failed jobs at once, flags downloading/tagging ones
-// "cancelling", and refuses done jobs with 400.
+// the history the service returns: one done job whose track is
+// still in the library (origin abc123, matches libraryFixture[0]),
+// and one whose track was deleted (origin gone1 — no library entry,
+// so its row must carry no play control).
+function historyFixture() {
+  return [
+    { job_id: 'hist-done', source: 'youtube', origin_id: 'abc123', title: 'recent one', origin_url: 'https://youtube.com/watch?v=abc123', album: '', status: 'done', error: null, added_at: '2026-12-09T08:00:00', finished_at: '2026-12-09T08:01:00', tag_source: null },
+    { job_id: 'hist-gone', source: 'youtube', origin_id: 'gone1', title: 'deleted track', origin_url: 'https://youtube.com/watch?v=gone1', album: '', status: 'done', error: null, added_at: '2026-12-09T07:00:00', finished_at: '2026-12-09T07:01:00', tag_source: null },
+  ];
+}
+
+// mock is per-dom: { queue, history, calls, deleteResp, cancelOverride,
+// clearDoneResp }.
+// deleteResp / cancelOverride / clearDoneResp are optional functions
+// taking the parsed body and returning { status, body }; without them
+// the mock mirrors the service: delete succeeds for any id, cancel
+// drops queued/failed jobs at once, flags downloading/tagging ones
+// "cancelling", and refuses done jobs with 400; clear-done moves all
+// done jobs from the queue into history and reports the count.
 function makeFetch(mock) {
   mock = mock || {};
   if (!mock.queue) mock.queue = [];
+  if (!mock.history) mock.history = [];
   if (!mock.calls) mock.calls = [];
   return async (url, opts) => {
     const u = String(url);
@@ -104,6 +128,19 @@ function makeFetch(mock) {
     if (u.includes('/api/status')) return ok({ disk: { total_bytes: 30000000000, free_bytes: 13000000000 } });
     if (u.includes('/api/library.json')) return ok(libraryFixture);
     if (u.includes('/api/queue')) return ok({ jobs: mock.queue });
+    if (u.includes('/api/history')) return ok(mock.history);
+    if (u.includes('/api/clear-done') && opts && opts.method === 'POST') {
+      const body = JSON.parse(opts.body || '{}');
+      mock.calls.push({ path: '/api/clear-done', body });
+      if (mock.clearDoneResp) {
+        const r = mock.clearDoneResp(body);
+        return ok(r.body, r.status);
+      }
+      const done = mock.queue.filter(j => j.status === 'done');
+      mock.queue = mock.queue.filter(j => j.status !== 'done');
+      mock.history = [...done, ...mock.history];
+      return ok({ ok: true, moved: done.length });
+    }
     if (u.includes('/api/delete') && opts && opts.method === 'POST') {
       const body = JSON.parse(opts.body || '{}');
       mock.calls.push({ path: '/api/delete', body });
@@ -254,7 +291,7 @@ function check(name, got, want) {
   dom2.window.__spaAdd.destroy();
 
   // ---- queue actions: cancel + done-row play, embed mode ----------------
-  const mock3 = { queue: queueFixture() };
+  const mock3 = { queue: queueFixture(), history: historyFixture() };
   const dom3 = new JSDOM(html, { url: 'https://tunes.casuconsulto.click/add/', runScripts: 'dangerously' });
   dom3.window.fetch = makeFetch(mock3);
   const registerCalls = [];
@@ -300,10 +337,40 @@ function check(name, got, want) {
   mock3.queue = mock3.queue.filter(j => j.job_id !== 'job-downloading'); // the worker abandons it
   await tick(2100); // the next 2s poll drops the row
   check('abandoned job leaves the queue on the poll', rowFor3('downloading track'), undefined);
+  // check 9, embed: the history section renders GET /api/history.
+  const hRows3 = () => [...doc3.querySelectorAll('#add-history-list > li')];
+  const hRowFor3 = (text) => hRows3().find(li => li.textContent.includes(text));
+  check('history row count', hRows3().length, 2);
+  check('history list has the tracks class', doc3.getElementById('add-history-list').classList.contains('tracks'), true);
+  const histA3 = hRowFor3('recent one').querySelector('a.t');
+  check('history row anchor href (embed)', histA3.getAttribute('href'), '/track/yt-abc123/');
+  check('history row anchor data-url', histA3.getAttribute('data-url'), libraryFixture[0].audio_url);
+  check('history row carries the done badge', hRowFor3('recent one').querySelector('.st').textContent, 'done');
+  check('deleted-track history row has no play control', hRowFor3('deleted track').querySelector('a.t'), null);
+  // "clear done" is visible while done rows exist.
+  const clearBtn3 = () => doc3.getElementById('add-clear-done');
+  check('clear-done visible with done rows', clearBtn3().hidden, false);
+  // a service error shows verbatim and keeps the rows.
+  mock3.clearDoneResp = () => ({ status: 500, body: { error: 'history write failed' } });
+  clearBtn3().click();
+  await tick(100);
+  check('failed clear-done shows the service error', status3(), 'history write failed');
+  check('failed clear-done keeps the done row', !!rowFor3('recent one'), true);
+  check('failed clear-done keeps history', hRows3().length, 2);
+  check('failed clear-done re-enables the button', clearBtn3().disabled, false);
+  // clear-done for real: the done row leaves the queue and appears
+  // in history, no reload; the button hides with no done rows left.
+  mock3.clearDoneResp = null;
+  clearBtn3().click();
+  await tick(100);
+  check('clear-done calls /api/clear-done', JSON.stringify(mock3.calls.filter(c => c.path === '/api/clear-done').map(c => c.body)), JSON.stringify([{}, {}]));
+  check('cleared done row leaves the queue', rowFor3('recent one'), undefined);
+  check('cleared done row appears in history', hRows3().length, 3);
+  check('clear-done hidden with no done rows', clearBtn3().hidden, true);
   dom3.window.__spaAdd.destroy();
 
   // ---- queue actions + delete, standalone mode --------------------------
-  const mock4 = { queue: queueFixture() };
+  const mock4 = { queue: queueFixture(), history: historyFixture() };
   const dom4 = new JSDOM(html, { url: 'https://tunes-add-page.vercel.app/', runScripts: 'dangerously' });
   dom4.window.fetch = makeFetch(mock4);
   dom4.window.confirm = () => true;
@@ -328,6 +395,21 @@ function check(name, got, want) {
   check('standalone delete calls /api/delete with the row id', JSON.stringify(mock4.calls.filter(c => c.path === '/api/delete').map(c => c.body)), JSON.stringify([{ id: 'yt:abc123' }]));
   check('standalone delete removes the row', doc4.querySelectorAll('#add-recent a.t').length, 1);
   check('standalone delete updates the count', doc4.getElementById('add-recent-count').textContent, '(1 track)');
+  // check 9, standalone: history rows link straight to the mp3, and
+  // a deleted-track row carries no play control.
+  const hRows4 = () => [...doc4.querySelectorAll('#add-history-list > li')];
+  const hRowFor4 = (text) => hRows4().find(li => li.textContent.includes(text));
+  check('standalone history row count', hRows4().length, 2);
+  const histA4 = hRowFor4('recent one').querySelector('a.t');
+  check('standalone history row href is the mp3', histA4.getAttribute('href'), libraryFixture[0].audio_url);
+  check('standalone history row has no data-url', histA4.getAttribute('data-url'), null);
+  check('standalone deleted-track history row has no play control', hRowFor4('deleted track').querySelector('a.t'), null);
+  check('standalone clear-done visible with done rows', doc4.getElementById('add-clear-done').hidden, false);
+  doc4.getElementById('add-clear-done').click();
+  await tick(100);
+  check('standalone clear-done removes the done row', rowFor4('recent one'), undefined);
+  check('standalone clear-done adds it to history', hRows4().length, 3);
+  check('standalone clear-done hidden with no done rows', doc4.getElementById('add-clear-done').hidden, true);
   dom4.window.__spaAdd.destroy();
 
   // ---- the built standalone page is self-contained ----------------------
@@ -342,6 +424,8 @@ function check(name, got, want) {
     check('standalone page has no player stylesheet', page.includes('/assets/style.css'), false);
     check('standalone page has no player chrome', page.includes('player_chrome'), false);
     check('standalone page queue list has the tracks class', page.includes('id="add-queue-list" class="tracks"'), true);
+    check('standalone page has the history list', page.includes('id="add-history-list"'), true);
+    check('standalone page has the clear-done button', page.includes('id="add-clear-done"'), true);
   } else {
     console.log('SKIP standalone page checks — no built page at', standalonePath, '(run ui/build-standalone.py first)');
   }
