@@ -20,7 +20,7 @@ import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 BASE = os.path.dirname(os.path.abspath(__file__))
 QUEUE_FILE = os.path.join(BASE, "queue.json")
 LIBRARY_FILE = os.path.join(BASE, "library.json")
@@ -1093,7 +1093,7 @@ class Handler(BaseHTTPRequestHandler):
         if not PASSCODE_SHA256 or not hmac.compare_digest(digest, PASSCODE_SHA256):
             return self._json(401, {"error": "bad passcode"})
         headers = {
-            "Set-Cookie": "%s=%s; HttpOnly; Secure; SameSite=Lax; Path=/; "
+            "Set-Cookie": "%s=%s; HttpOnly; Secure; SameSite=None; Path=/; "
                           "Max-Age=%d" % (COOKIE_NAME, session_token(), 30 * 86400)
         }
         self._json(200, {"ok": True}, extra_headers=headers)
