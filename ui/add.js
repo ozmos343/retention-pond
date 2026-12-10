@@ -122,7 +122,12 @@
       showMain();
     }).catch(function () { showPass(); });
   }
-  if (loginBtn) loginBtn.addEventListener('click', function () {
+  // real <form> now (named password field + username field, so
+  // bitwarden sees a complete login form). submit runs the login;
+  // the form never posts natively.
+  var loginForm = document.getElementById('add-login-form');
+  if (loginForm) loginForm.addEventListener('submit', function (ev) {
+    ev.preventDefault();
     var code = (passInput.value || '').trim();
     if (!code) return;
     loginBtn.disabled = true;
@@ -144,9 +149,6 @@
       loginBtn.disabled = false;
       if (passErr) passErr.hidden = false;
     });
-  });
-  if (passInput) passInput.addEventListener('keydown', function (ev) {
-    if (ev.key === 'Enter') loginBtn.click();
   });
 
   // ---- omni-box ---------------------------------------------------------
