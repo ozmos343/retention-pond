@@ -1,5 +1,33 @@
 # changelog
 
+## 1.1.0 — 2026-12-09
+
+download management: delete finished downloads and cancel queued or
+running ones. additive only — no existing endpoint changes behaviour.
+
+- `POST /api/delete` (passcode session): takes a library id
+  (`yt:…` / `sc:…` / `suno:…`). removes the entry from `library.json`
+  and deletes its mp3 + cover jpg from disk — the file paths are
+  resolved from the entry's stored `audio_url` / `cover_url`, never
+  from client-supplied paths. an id that is not in the library gets
+  404 (`not in library`); seed tracks are never in `library.json`,
+  so they are not deletable this way.
+- `POST /api/cancel` (passcode session): takes a `job_id`. a queued
+  job is removed from the queue immediately; a failed job clears the
+  same way. a downloading / tagging job is flagged `cancelled` and
+  the worker abandons it at the next phase check (start,
+  post-download, pre-tagging, pre-library-write), removing the job
+  and deleting any partial file — a cancelled job never resumes and
+  never leaves a partial mp3/jpg behind. a done job gets 400.
+- `tests/test_delete_cancel.py`: real `app.py` in a temp dir with
+  test-only credentials and a stub yt-dlp; covers delete removing
+  the entry + both files and refusing unknown ids, cancel removing a
+  queued job and abandoning a downloading one with no partial file
+  left, failed-job clearing, done-job refusal, and 401s for both
+  endpoints unauthenticated. also fixes `_free_port` in both test
+  files (bind port 0 — the fixed probe port failed with EADDRINUSE
+  while the previous run's socket was still in TIME_WAIT).
+
 ## 1.0.1 — 2026-12-09
 
 one line, and it unblocks the standalone page: the login `Set-Cookie`

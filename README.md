@@ -6,7 +6,7 @@ tags it properly, fetches lyrics and cover art, and drops a finished mp3
 in a folder. one file, no database, no accounts — one shared passcode
 per instance, operated by staff, not by end users.
 
-this is v1.0.0. it descends from tunes-add 1.1.2, the service that powers
+this is v1.1.0. it descends from tunes-add 1.1.2, the service that powers
 the `/add` page of the tunes player — the code here is a verbatim copy
 of that live service, plus the packaging (requirements, systemd unit,
 caddy snippet) it never had. nothing about how it behaves has changed.
@@ -149,9 +149,20 @@ a breaking change to an existing one.
 | `GET /api/queue` | passcode session | all jobs, newest first, with status + errors |
 | `POST /api/enqueue` | passcode session | one job (`{source, id, title, url}`) or a playlist/set/album expansion (`{playlist_url}`); dedup by origin id; returns `{queued, skipped}` or `{status: "queued"\|"already"}` |
 | `POST /api/retry` | passcode session | re-queues a failed job by `job_id` (only failed jobs) |
+| `POST /api/delete` | passcode session | deletes a finished download by library `id` (`{id: "yt:…"}`); removes the entry from `library.json` and its mp3 + cover jpg from disk; 404 when the id is not in the library |
+| `POST /api/cancel` | passcode session | cancels a job by `job_id`; queued/failed jobs are removed at once, downloading/tagging jobs are flagged and the worker abandons them (job removed, partial file deleted); done jobs get 400 |
 
 job lifecycle: `queued → downloading → tagging → done | failed`.
 3 workers, 5s cooldown per worker after each job.
+
+a cancelled job leaves the queue entirely: a queued or failed job is
+removed by the cancel call itself; a downloading or tagging job is
+flagged `cancelled` and the worker drops it at the next phase check
+(start, post-download, pre-tagging, pre-library-write), deleting any
+partial mp3/jpg. a cancelled job never resumes and never leaves a
+partial file. delete is library-only: only entries in `library.json`
+can be deleted, which is also what keeps the seed tracks out of
+reach — they are never in the library.
 
 a library entry: `id` (`yt:<video-id>` / `sc:<track-id>` /
 `suno:<clip-id>`), `title`, `artist`, `album`, `duration` (seconds),
@@ -208,9 +219,6 @@ it is not a multi-user service.
 - **bulk export.** today the only way to get files off the box is one
   mp3 at a time through the file server. staff filling a dozen mp3
   players need a "download everything as a .zip" — coming next.
-- **delete.** there is no delete endpoint and no delete button; cleanup
-  is manual (stop the service, edit the json, delete the media,
-  restart). coming next.
 - **cookie health check.** a "test youtube" button that reports whether
   the cookies are still valid, instead of guessing. coming next.
 - **spotify.** a metadata-match download (spotify metadata, audio from
