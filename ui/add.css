@@ -1,0 +1,71 @@
+/* ui/add.css — the standalone /add page's stylesheet, and nothing else.
+   extracted verbatim (dec 9, 2026) from the rules the /add page uses in
+   la.playa's build.py CSS — base page rules + the track-row rules the
+   recently-added list needs + every #add-* rule. the whole player
+   stylesheet is NOT copied: no drawer, no now-bar, no full-screen
+   player, no queue sheet, no playlists, no recaps, no settings.
+   note: la.playa keeps its own copy of the #add-* rules inside
+   build.py's CSS string, so the two can drift — if you restyle the
+   interface, change both, or the embed and the standalone page will
+   disagree. the .mini-head block is standalone-only (the embed uses
+   the player's own header instead). */
+*{box-sizing:border-box}
+body{background:#050505;color:#d8ffe9;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;margin:0 auto;padding:0 16px 48px;line-height:1.5;max-width:780px}
+body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:50;background:repeating-linear-gradient(0deg,rgba(0,255,102,.014) 0 1px,transparent 1px 4px)}
+a{color:#00e5d0;text-decoration:none}
+a:hover{color:#00ff66;text-decoration:underline}
+h1{color:#00ff66;font-size:clamp(28px,6vw,56px);margin:24px 0 4px;letter-spacing:.04em}
+@keyframes flick{0%,93%,96%,100%{opacity:1}94%,95%{opacity:.55}}
+h2{color:#ff00c8;font-size:20px;margin:32px 0 8px;border-bottom:1px solid #222;padding-bottom:4px}
+h2 .count{color:#00e5d0;font-size:14px}
+.sub{color:#9aa79f}.accent{color:#ff00c8}
+[hidden]{display:none!important}
+input:focus,button:focus{outline:2px solid #00ff66}
+ul.tracks{list-style:none;margin:0;padding:0}
+ul.tracks li{display:flex;align-items:center;gap:8px;padding:12px 4px;border-bottom:1px solid #111}
+ul.tracks li a.t{flex:1;min-width:0;display:grid;grid-template-columns:minmax(0,1fr) auto auto auto;gap:10px;align-items:baseline;color:#d8ffe9}
+ul.tracks li a.t.has-artist{grid-template-columns:minmax(0,1fr) auto auto auto auto}
+ul.tracks li .t-artist{color:#9aa79f;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:120px}
+ul.tracks li a.t:hover{color:#00ff66}
+ul.tracks li .t-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+ul.tracks li .dur{color:#9aa79f;white-space:nowrap}
+ul.tracks li .src{color:#ff00c8;font-size:12px;white-space:nowrap}
+/* minimal header: wordmark + tagline, no drawer, no nav. the embed
+   never renders this — it uses the player's own header. */
+.mini-head{padding:16px 0 0;border-bottom:1px solid #1c1c1c}
+.mini-head .wordmark{color:#00ff66;font-size:28px;letter-spacing:.04em;animation:flick 9s infinite}
+.mini-head .wordmark:hover{color:#00ff66;text-decoration:none}
+.mini-head p{margin:4px 0 12px}
+#add-disk{border:1px dashed #333;padding:12px 16px;margin:16px 0;max-width:640px}
+#add-disk .bar{height:10px;background:#111;margin:8px 0}
+#add-disk .bar i{display:block;height:100%;background:#00ff66}
+#add-search{display:flex;gap:8px;flex-wrap:wrap;margin:16px 0;max-width:640px}
+#add-search input{flex:1;min-width:200px;background:#0a0a0a;color:#d8ffe9;border:1px solid #00e5d0;padding:10px 12px;font:inherit}
+#add-search button{background:#00ff66;color:#050505;border:0;font:inherit;font-weight:700;cursor:pointer;padding:10px 16px;min-height:44px}
+#add-results{max-width:640px}
+#add-results .r-sec h3{color:#00e5d0;font-size:16px;margin:24px 0 4px}
+#add-results .r-list{list-style:none;margin:0;padding:0}
+#add-results .r-list li{display:flex;gap:12px;align-items:center;padding:10px 0;border-bottom:1px solid #111;cursor:default}
+#add-results .r-list li.sel{background:#0a2418}
+#add-results img{width:96px;height:54px;object-fit:cover;flex:none;border:1px solid #222}
+#add-results .r-meta{flex:1;min-width:0}
+#add-results .r-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#add-results .r-sub{color:#9aa79f;font-size:12px}
+#add-results .r-list button{background:#0a0a0a;color:#00e5d0;border:1px solid #00e5d0;font:inherit;cursor:pointer;padding:8px 14px;min-height:44px;flex:none}
+#add-results .r-list button:disabled{color:#555;border-color:#333;cursor:default}
+#add-results .r-more{background:#0a0a0a;color:#00e5d0;border:1px solid #00e5d0;font:inherit;cursor:pointer;padding:10px 16px;min-height:44px;margin:12px 0}
+#add-results .r-more:disabled{color:#555;border-color:#333;cursor:default}
+#add-results .r-empty{color:#9aa79f;font-size:14px;padding:8px 0}
+#add-selbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:12px 0;max-width:640px;padding:10px 12px;border:1px solid #ff00c8;background:#0a0a0a}
+#add-selbar button{background:#0a0a0a;color:#00e5d0;border:1px solid #00e5d0;font:inherit;cursor:pointer;padding:8px 14px;min-height:44px}
+#add-select-toggle{background:#0a0a0a;color:#00e5d0;border:1px solid #00e5d0;font:inherit;cursor:pointer;padding:8px 14px;min-height:44px;margin:12px 0}
+#add-queue-list{list-style:none;margin:0;padding:0;max-width:640px}
+#add-queue-list li{padding:8px 0;border-bottom:1px solid #111;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+#add-queue-list .st{font-size:12px;padding:1px 8px;border:1px solid #00e5d0;color:#00e5d0;white-space:nowrap}
+#add-queue-list .st.failed{border-color:#ff00c8;color:#ff00c8}
+#add-queue-list .st.done{border-color:#00ff66;color:#00ff66}
+#add-queue-list .st.downloading{border-color:#ffb000;color:#ffb000}
+#add-queue-list .st.tagging{border-color:#00e5d0;color:#00e5d0}
+#add-pass{border:1px dashed #ff00c8;padding:16px;margin:16px 0;max-width:640px}
+#add-pass input{background:#0a0a0a;color:#d8ffe9;border:1px solid #ff00c8;padding:10px 12px;font:inherit;margin-right:8px}
+#add-pass button{background:#ff00c8;color:#050505;border:0;font:inherit;font-weight:700;cursor:pointer;padding:10px 16px;min-height:44px}

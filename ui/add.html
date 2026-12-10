@@ -1,0 +1,64 @@
+<!-- ui/add.html — the /add interface fragment, owned by tunes-add.
+     one source of truth, two consumers:
+
+     1. la.playa embeds it: build.py reads this file at build time,
+        substitutes {{SERVICE_URL}} / {{RECENT_COUNT}} / the recent rows,
+        and wraps it in the player chrome — the shared head, the site
+        header + drawer, the now-playing bar / full-screen player /
+        queue sheet (player_chrome()), and assets/index-player.js, which
+        provides window.__playerRegisterRows for inline playback of the
+        recently-added rows. none of that chrome lives in this file.
+     2. the standalone page: ui/build-standalone.py wraps this same
+        fragment in a minimal header + its own head, with no player
+        chrome and no index-player.js; recently-added rows then link
+        straight to the mp3s (see add.js, canPlayInline()).
+
+     placeholders (both builders substitute all three; build-standalone
+     leaves the recent rows as the placeholder below):
+       {{SERVICE_URL}}    the tunes-add service origin, e.g.
+                          https://add.casuconsulto.click — the one
+                          config value, baked in at build time.
+       {{RECENT_COUNT}}   e.g. "12 tracks" — the la.playa embed fills it
+                          from the build-time library; the standalone
+                          build writes "0 tracks" and add.js corrects it
+                          live from /api/library.json.
+       <!-- ADD-RECENT-ROWS -->  the insertion point for build-time
+                          recently-added rows (la.playa only).
+     markers: the fragment between ADD-INTERFACE-BEGIN / END is the
+     interface. everything outside those markers in this file is a
+     comment for the humans who maintain it.
+-->
+<!-- ADD-INTERFACE-BEGIN -->
+<section id="add" data-service="{{SERVICE_URL}}">
+<div id="add-disk"><p class="sub">disk: checking&hellip;</p><div class="bar"><i style="width:0%"></i></div></div>
+<div id="add-pass" hidden>
+<p>this page is gated — the download endpoint runs code on the audio box. enter the passcode once; it stays logged in on this device.</p>
+<p><input id="add-passcode" type="password" placeholder="passcode" aria-label="passcode" autocomplete="current-password" /> <button id="add-login" type="button">unlock</button></p>
+<p class="sub" id="add-pass-err" hidden>wrong passcode.</p>
+</div>
+<div id="add-main" hidden>
+<div id="add-search">
+<input id="add-q" type="search" placeholder="search, or paste a youtube / soundcloud / suno link&hellip;" aria-label="search or paste a link" />
+<button id="add-go" type="button">go</button>
+</div>
+<p class="sub">suno search needs a signed-in session, so suno is link-only — paste the url. text search covers youtube + soundcloud, listed separately.</p>
+<div id="add-selbar" hidden>
+<span id="add-sel-count">0 selected</span>
+<button id="add-sel-queue" type="button">queue selected</button>
+<button id="add-sel-cancel" type="button">cancel</button>
+</div>
+<button id="add-select-toggle" type="button" hidden>select multiple</button>
+<p class="sub" id="add-status"></p>
+<div id="add-results"></div>
+<h2>download queue</h2>
+<ul id="add-queue-list"></ul>
+<p class="sub">the queue is the box's own — it keeps downloading even if you close this page.</p>
+</div>
+</section>
+<main>
+<h2>recently added <span class="count" id="add-recent-count">({{RECENT_COUNT}})</span></h2>
+<ul class="tracks" id="add-recent">
+<!-- ADD-RECENT-ROWS -->
+</ul>
+</main>
+<!-- ADD-INTERFACE-END -->
