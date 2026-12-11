@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""history + clear-done tests for retention-pond 1.1.0.
+"""history + clear-done tests for retention-pond 1.2.0.
 
 Starts the real app.py in a temp dir with test-only credentials
 (the passcode and session secret below are invented for this test and
@@ -179,9 +179,9 @@ class HistoryTest(unittest.TestCase):
         return json.loads(body)
 
     # -- tests
-    def test_a_status_reports_1_1_0(self):
+    def test_a_status_reports_1_2_0(self):
         _, body = self._get("/api/status", auth=False)
-        self.assertEqual(json.loads(body).get("version"), "1.1.0")
+        self.assertEqual(json.loads(body).get("version"), "1.2.0")
 
     def test_b_sweep_moves_old_done_only(self):
         # the first queue read runs the sweep.

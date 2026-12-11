@@ -1,5 +1,73 @@
 # changelog
 
+## 1.2.0 — 2026-12-11
+
+the download ledger + playlist paging (oz, Dec 11, 2026). deleting a
+track used to erase every trace of it, so resubmitting a playlist it
+came from silently redownloaded it; and the 200-track playlist cap
+was a slice of the playlist, so a >200 playlist could never get past
+its first 200. additive only — existing endpoints and response
+fields keep their meaning.
+
+- `ledger.json`, next to `library.json` / `history.json`: one entry
+  per track ever successfully downloaded — `{id, source, origin_id,
+  title, artist, origin_url, downloaded_at, deleted_at, state:
+  "present"|"deleted", inferred}`. recorded on download completion
+  (the only place a tombstone flips back to present); failed and
+  cancelled downloads write nothing — a failed download is not
+  "handled" and stays retryable, and a failed explicit redownload
+  leaves the tombstone standing.
+- backfill on startup when the ledger is missing entries: library
+  tracks are present (`downloaded_at` = `added_at`); done jobs (in
+  history, or still in the queue awaiting the sweep) whose track is
+  not in the library are inferred deleted, with `deleted_at` = the
+  backfill moment and `inferred: true` marking that the real
+  deletion time is unknowable. failed jobs are never backfilled.
+  backfill only adds missing entries, never modifies one — idempotent,
+  and a tombstone cannot resurrect on restart.
+- `POST /api/delete` additionally purges the track's history rows
+  (and done queue rows, which would sweep into history within the
+  hour and resurrect the row) and tombstones the ledger entry.
+  response gains `history_purged` / `queue_purged`. still
+  library-only: seed tracks and already-deleted (ledger/history-only)
+  tracks get the same 404.
+- playlist/set/album expansion: the whole expansion is classified
+  first (already present incl. suno seed, already queued,
+  ledger-deleted), then at most 200 **newly queued** tracks are
+  taken — the cap is a per-submission batch, and resubmitting pages
+  through the rest. this also caps suno playlist/album expansions,
+  which previously queued without limit. every enqueue response
+  gains `truncated` (queueable tracks left past the batch; not
+  counted in `skipped`), `skipped_present` (unique tracks already
+  here), and `skipped_deleted` (unique tombstoned tracks as
+  `{id, title, source, origin_url}`, `id` = origin id, ready for
+  the ui to flag with a click-to-redownload).
+- `explicit: true` on a single-track enqueue bypasses the tombstone
+  skip — the deliberate click (single search-result queue, or the
+  redownload button). multi-select batches and playlist urls do not
+  send it and stay filtered; the server honours it only when the
+  submission expands to exactly one entry, so a pasted song link
+  with the flag counts as deliberate while a real playlist cannot
+  consent for all its tracks. a single-track submission skipped as
+  deleted answers `status: "deleted"` (new); `"already"` is
+  unchanged for present/queued. `POST /api/retry` untouched.
+- `tests/test_ledger_playlist.py` (18 tests): unit tests for
+  backfill inference (library=present, history/queue-done-only=
+  deleted, failed never ledgered, idempotent, tombstone not
+  resurrected), `record_download` creating and flipping entries,
+  and `_plan_enqueue` (filter-before-cap, explicit single vs bulk,
+  active/seed/duplicates); http tests against the real service
+  with a stub yt-dlp for startup backfill, delete purging history +
+  tombstoning, single-track deleted/already/explicit answers, a
+  failed explicit redownload keeping the tombstone, a failed new
+  download staying unledgered, restart idempotence, and playlist
+  paging 200 → 200 → 50 → 0 over a 450-track playlist with present
+  and deleted tracks mixed in. download completion itself is
+  covered at the `record_download` helper `process_job` calls (the
+  test python has no mutagen, so no successful download runs in
+  the suite — same as every earlier suite). version assertions in
+  the delete/cancel and history suites bumped to 1.2.0.
+
 ## 1.1.0 — 2026-12-09
 
 download management: delete finished downloads and cancel queued or

@@ -6,10 +6,11 @@ tags it properly, fetches lyrics and cover art, and drops a finished mp3
 in a folder. one file, no database, no accounts — one shared passcode
 per instance, operated by staff, not by end users.
 
-this is v1.1.0. it descends from tunes-add 1.1.2, the service that powers
-the `/add` page of the tunes player — the code here is a verbatim copy
+this is v1.2.0. it descends from tunes-add 1.1.2, the service that powers
+the `/add` page of the tunes player — it started as a verbatim copy
 of that live service, plus the packaging (requirements, systemd unit,
-caddy snippet) it never had. nothing about how it behaves has changed.
+caddy snippet) it never had, and has grown additively since (delete,
+cancel, download history, and now the download ledger below).
 
 ## what the operator does
 
@@ -22,6 +23,13 @@ caddy snippet) it never had. nothing about how it behaves has changed.
 4. when the downloads are done, the files are in the media folder as
    tagged mp3s with cover art: `artist - title [id].mp3`. copy them
    onto the mp3 players (usb / drag-and-drop).
+
+two things worth knowing: a playlist queues at most 200 new tracks
+per submit — submit the same playlist again to get the next batch —
+and deleting a track sticks: resubmitting a playlist it came from
+skips it (the client flags skipped tracks) instead of quietly
+downloading it again. bringing a deleted track back is a deliberate
+click on that track, never a side effect of a playlist.
 
 that is the whole job. the rest of this readme is what keeps the tool
 alive underneath you.
@@ -149,9 +157,9 @@ a breaking change to an existing one.
 | `GET /api/queue` | passcode session | all jobs, newest first, with status + errors; reading it sweeps done jobs older than 1 hour into the download history (see below) |
 | `GET /api/history` | passcode session | download history: done jobs that left the active queue, newest first, capped at the last 100 |
 | `POST /api/clear-done` | passcode session | moves ALL done jobs from the active queue to history immediately, regardless of age; returns `{"ok": true, "moved": N}` |
-| `POST /api/enqueue` | passcode session | one job (`{source, id, title, url}`) or a playlist/set/album expansion (`{playlist_url}`); dedup by origin id; returns `{queued, skipped}` or `{status: "queued"\|"already"}` |
+| `POST /api/enqueue` | passcode session | one job (`{source, id, title, url}`, plus optional `explicit: true` — see the ledger below) or a playlist/set/album expansion (`{playlist_url}`); dedup by origin id; returns `{queued, skipped, truncated, skipped_present, skipped_deleted}` for a playlist, or the same fields plus `status: "queued"\|"already"\|"deleted"` for a single track |
 | `POST /api/retry` | passcode session | re-queues a failed job by `job_id` (only failed jobs) |
-| `POST /api/delete` | passcode session | deletes a finished download by library `id` (`{id: "yt:…"}`); removes the entry from `library.json` and its mp3 + cover jpg from disk; 404 when the id is not in the library |
+| `POST /api/delete` | passcode session | deletes a finished download by library `id` (`{id: "yt:…"}`); removes the entry from `library.json`, its mp3 + cover jpg from disk, and its download-history rows, and tombstones it in the ledger; returns `{ok, id, deleted, history_purged, queue_purged}`; 404 when the id is not in the library |
 | `POST /api/cancel` | passcode session | cancels a job by `job_id`; queued/failed jobs are removed at once, downloading/tagging jobs are flagged and the worker abandons them (job removed, partial file deleted); done jobs get 400 |
 
 job lifecycle: `queued → downloading → tagging → done | failed`.
@@ -180,6 +188,80 @@ carry `finished_at`); the library entry is what makes a history row
 playable — a track deleted from the library afterwards has no play
 control in the history list.
 
+**the download ledger (1.2.0).** `ledger.json`, next to
+`library.json` / `history.json`, records every track the service has
+ever successfully downloaded — one entry per track:
+`{id, source, origin_id, title, artist, origin_url, downloaded_at,
+deleted_at, state: "present"|"deleted", inferred}`. it exists so a
+deliberate delete sticks: before the ledger, deleting a track erased
+every trace of it, and resubmitting a playlist it came from silently
+redownloaded it. now `POST /api/delete` also purges the track's
+history rows (and any done queue rows, which would otherwise sweep
+into history within the hour and resurrect the row) and leaves a
+tombstone (`state: "deleted"`, `deleted_at` set). bulk submissions
+skip tombstoned tracks and report them; bringing one back takes an
+explicit single-track submission (below), and the tombstone flips
+back to present only when that redownload **completes** — a failed or
+cancelled attempt leaves it standing. failed downloads are never
+ledgered as handled: they stay retryable exactly as before.
+
+on first startup with no `ledger.json`, the ledger is backfilled
+from the library + history. the inference, stated plainly: a track
+in the library is present (`downloaded_at` = its `added_at`); a done
+job (in history, or still in the queue awaiting the sweep) whose
+track is **not** in the library was downloaded and is no longer
+here, so it is inferred deleted — the real deletion time is
+unknowable after the fact, so `deleted_at` is the backfill moment
+and `inferred: true` says so. failed jobs prove nothing and are
+never backfilled. backfill only adds missing entries and never
+modifies an existing one, so it is idempotent and a tombstone cannot
+resurrect on restart. if ledger and library ever disagree (crash
+mid-delete, hand-edited files), enqueue resolves it by precedence —
+library presence wins over a tombstone — and the next delete or
+completed download rewrites the entry. delete stays library-only: a
+track that exists only in the ledger/history (already deleted) gets
+the same 404 as a seed track.
+
+**playlist paging (1.2.0).** the 200-track cap on a playlist/set/
+album expansion is a per-submission batch of **newly queued** tracks,
+not a slice of the playlist. every expanded entry is classified
+first — already present (library or suno seed), already queued,
+ledger-deleted — and only queueable tracks count against the 200.
+the response gains three fields (additive; `queued` / `skipped` keep
+their meaning, and truncated tracks are not counted in `skipped`):
+
+- `truncated` — queueable tracks left over past the batch.
+  resubmitting the same playlist pages through it: the first batch
+  is now present/queued, so the next submit queues the next 200.
+- `skipped_present` — unique tracks already here (library or seed).
+  already-queued tracks count in `skipped` only.
+- `skipped_deleted` — unique tombstoned tracks, as
+  `{id, title, source, origin_url}` where `id` is the **origin id**,
+  exactly what an explicit redownload submission sends back. the ui
+  flags these with a click-to-redownload affordance.
+
+classification covers the whole expansion, not just the first batch,
+so `skipped_present` / `skipped_deleted` describe the entire playlist
+even when the cap fills early. duplicates within one submission
+classify once; extra copies count in `skipped`.
+
+**which submissions filter, which bypass.** every enqueue path
+filters tombstoned tracks by default. the one bypass is
+`explicit: true` on a **single-track** submission — "this one track,
+deliberately": the ui sends it for a single search-result queue
+click and for the redownload button on a skipped-deleted flag, and
+does not send it for multi-select batches (one `{source, id}` call
+per track, indistinguishable server-side from a single click — the
+flag is the distinction) or playlist urls. the server honours the
+flag only when the submission expands to exactly one entry, so
+sending it with a pasted song link is safe: a one-track expansion
+counts as deliberate, a real playlist stays filtered. a single-track
+submission that queues nothing answers `status: "deleted"` when the
+track was tombstone-skipped (with the track in `skipped_deleted`),
+and the pre-existing `status: "already"` otherwise. `POST /api/retry`
+is untouched: retrying a failed job is a deliberate per-job action,
+and failed downloads are not in the ledger.
+
 a library entry: `id` (`yt:<video-id>` / `sc:<track-id>` /
 `suno:<clip-id>`), `title`, `artist`, `album`, `duration` (seconds),
 `audio_url`, `cover_url` (or null), `added_at`, `origin_url`, `source`,
@@ -188,7 +270,7 @@ a library entry: `id` (`yt:<video-id>` / `sc:<track-id>` /
 `GET /api/status` answers:
 
 ```json
-{"version": "1.1.2", "max_workers": 3,
+{"version": "1.2.0", "max_workers": 3,
  "disk": {"total_bytes": 0, "free_bytes": 0, "used_bytes": 0, "music_audio_bytes": 0},
  "queue": {"queued": 0, "downloading": 0, "done": 0, "failed": 0}}
 ```
@@ -243,10 +325,13 @@ it is not a multi-user service.
 
 ## moving the service
 
-the state to carry is four files: `queue.json` + `library.json` +
-`cookies.txt` + `.env`. copy those four and no job or download is
-lost. the mp3s themselves move with the audio dir (or stay put behind
-the same audio host).
+the state to carry is six files: `queue.json` + `library.json` +
+`history.json` + `ledger.json` + `cookies.txt` + `.env`. copy those
+and no job, download, or deletion is lost — leave `ledger.json`
+behind and deliberately deleted tracks will redownload on the next
+playlist resubmit (the backfill can only infer deletions it can
+still see evidence of). the mp3s themselves move with the audio dir
+(or stay put behind the same audio host).
 
 ## fragility worth knowing
 

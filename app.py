@@ -20,11 +20,18 @@ import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 BASE = os.path.dirname(os.path.abspath(__file__))
 QUEUE_FILE = os.path.join(BASE, "queue.json")
 LIBRARY_FILE = os.path.join(BASE, "library.json")
 HISTORY_FILE = os.path.join(BASE, "history.json")
+LEDGER_FILE = os.path.join(BASE, "ledger.json")
+# playlist expansion queues at most this many NEW tracks per
+# submission (oz, Dec 11, 2026): already-present, already-queued and
+# ledger-deleted tracks are filtered out BEFORE the cap applies, so
+# resubmitting the same playlist pages through it batch by batch
+# instead of re-offering the same first 200 forever.
+PLAYLIST_BATCH_CAP = 200
 # history: done jobs leave the active queue after this long (1h) into
 # history.json, newest first, capped at this many entries.
 HISTORY_AGE_SECONDS = 3600
@@ -99,6 +106,8 @@ state_lock = threading.Lock()
 queue = []          # list of job dicts
 library = []        # list of completed entries
 history = []        # done jobs moved out of the queue, newest first
+ledger = []         # download ledger: one entry per track ever
+                    # downloaded, present or tombstoned (see below)
 _mb_lock = threading.Lock()
 _mb_last = 0.0
 _host_lock = threading.Lock()
@@ -122,11 +131,18 @@ def save_json(path, data):
 
 
 def load_state():
-    global queue, library, history
+    global queue, library, history, ledger
     with state_lock:
         queue = load_json(QUEUE_FILE, [])
         library = load_json(LIBRARY_FILE, [])
         history = load_json(HISTORY_FILE, [])
+        ledger = load_json(LEDGER_FILE, [])
+        # one-time migration, then a no-op: fill in ledger entries
+        # for tracks downloaded before the ledger existed. only
+        # ever ADDS missing entries (see _backfill_ledger_locked).
+        backfilled = _backfill_ledger_locked()
+    if backfilled:
+        save_ledger()
 
 
 def save_queue():
@@ -142,6 +158,185 @@ def save_library():
 def save_history():
     with state_lock:
         save_json(HISTORY_FILE, history)
+
+
+def save_ledger():
+    with state_lock:
+        save_json(LEDGER_FILE, ledger)
+
+
+# ---------------------------------------------------------------- ledger
+# the download ledger (1.2.0, oz Dec 11, 2026): a persistent record
+# of every track this service has ever successfully downloaded, in
+# ledger.json next to library.json / history.json. one entry per
+# track, keyed by (source, origin_id):
+#
+#   {"id": "yt:<origin-id>",        # library id
+#    "source": "youtube",           # youtube | soundcloud | suno
+#    "origin_id": "<origin-id>",
+#    "title": "...", "artist": "...",
+#    "origin_url": "https://...",
+#    "downloaded_at": "<iso>" | null,   # last successful download
+#    "deleted_at": "<iso>" | null,      # set while tombstoned
+#    "state": "present" | "deleted",
+#    "inferred": bool}   # true when the entry came from backfill
+#                        # inference, not an observed download/delete
+#
+# why: deleting a track used to erase every trace of it, so
+# resubmitting a playlist it came from silently redownloaded it.
+# now delete leaves a tombstone: bulk/playlist submissions skip
+# tombstoned tracks (and report them in skipped_deleted so the ui
+# can flag them), and only an explicit single-track submission --
+# the ui's redownload click -- brings one back. the tombstone
+# flips back to present only when that redownload COMPLETES; a
+# failed or cancelled attempt leaves it standing. failed downloads
+# are never ledgered as handled (oz undecided on failed-download
+# policy, Dec 11, 2026 -- current retry behaviour stands).
+LIBRARY_ID_PREFIX = {"youtube": "yt", "soundcloud": "sc", "suno": "suno"}
+PREFIX_SOURCE = {v: k for k, v in LIBRARY_ID_PREFIX.items()}
+
+
+def _library_id(source, origin_id):
+    """Library id for a track: 'yt:<id>' / 'sc:<id>' / 'suno:<id>'."""
+    return "%s:%s" % (LIBRARY_ID_PREFIX.get(source, source), origin_id)
+
+
+def _split_library_id(lib_id):
+    """(source, origin_id) from a library id; source is None when the
+    prefix is not a known one."""
+    prefix, _, origin_id = (lib_id or "").partition(":")
+    return PREFIX_SOURCE.get(prefix), origin_id
+
+
+def _ledger_find_locked(source, origin_id):
+    """The ledger entry for one track, or None. Caller holds
+    state_lock."""
+    for e in ledger:
+        if e.get("source") == source and e.get("origin_id") == origin_id:
+            return e
+    return None
+
+
+def _ledger_upsert_locked(source, origin_id, **fields):
+    """Create or update the ledger entry for one track. Caller holds
+    state_lock; the caller saves. Fields left as None in `fields`
+    do not overwrite an existing value, so a sparse record (a
+    history row has no artist) cannot blank out a fuller one."""
+    entry = _ledger_find_locked(source, origin_id)
+    if entry is None:
+        entry = {"id": _library_id(source, origin_id),
+                 "source": source, "origin_id": origin_id,
+                 "title": "", "artist": "", "origin_url": "",
+                 "downloaded_at": None, "deleted_at": None,
+                 "state": "present", "inferred": False}
+        ledger.append(entry)
+    for k, v in fields.items():
+        if v is not None:
+            entry[k] = v
+    return entry
+
+
+def _ledger_record_present_locked(lib_entry):
+    """Mark a track present after a successful download. Caller
+    holds state_lock; the caller saves. This is the ONLY place a
+    tombstone flips back: download completion, never enqueue."""
+    source = lib_entry.get("source")
+    _, origin_id = _split_library_id(lib_entry.get("id"))
+    if not source or not origin_id:
+        return None
+    entry = _ledger_upsert_locked(
+        source, origin_id,
+        title=lib_entry.get("title") or None,
+        artist=lib_entry.get("artist") or None,
+        origin_url=lib_entry.get("origin_url") or None,
+        downloaded_at=lib_entry.get("added_at") or now_iso(),
+        state="present", inferred=False)
+    # cleared explicitly: in _ledger_upsert_locked a None field means
+    # "leave the existing value alone", which is the opposite of
+    # what flipping a tombstone back to present needs.
+    entry["deleted_at"] = None
+    return entry
+
+
+def record_download(lib_entry):
+    """Ledger a successful download (present, tombstone cleared).
+    process_job calls the locked variant inline with the library
+    append; this wrapper is the same operation standalone."""
+    with state_lock:
+        _ledger_record_present_locked(lib_entry)
+    save_ledger()
+
+
+def _backfill_ledger_locked():
+    """Fill in ledger entries for tracks downloaded before the
+    ledger existed. Caller holds state_lock. Returns True when
+    anything was added (the caller saves).
+
+    Inference, stated plainly because it is inference:
+    - a track in library.json was downloaded and is still here:
+      present, downloaded_at = the entry's added_at.
+    - a DONE job (in history.json, or still in the active queue
+      awaiting the history sweep) whose track is NOT in the
+      library was downloaded and is no longer here, so it is
+      inferred deleted. the actual deletion time is unknowable
+      after the fact: deleted_at is the backfill moment and
+      inferred=true says so. (a done job implies a library entry
+      once existed -- the entry is appended before the job is
+      marked done -- so "done but not in library" really does
+      mean the entry was removed, i.e. deleted.)
+    - failed jobs prove nothing and are never backfilled.
+
+    Backfill only ADDS entries that are missing; it never modifies
+    an existing one. That is what makes it idempotent and keeps a
+    tombstone from resurrecting on restart: after the first run
+    every known track has an entry, so later runs add nothing,
+    and a deleted track (gone from library and, post-1.2.0,
+    purged from history) leaves no evidence that could re-create
+    it as present. If ledger and library ever disagree (crash
+    mid-delete, hand-edited files), enqueue resolves it by
+    precedence -- library presence wins over a tombstone -- and
+    the next delete or completed download rewrites the entry."""
+    known = {(e.get("source"), e.get("origin_id")) for e in ledger}
+    changed = False
+    library_keys = set()
+    for e in library:
+        source = e.get("source")
+        prefix_source, origin_id = _split_library_id(e.get("id"))
+        source = source or prefix_source
+        if not source or not origin_id:
+            continue
+        library_keys.add((source, origin_id))
+        if (source, origin_id) in known:
+            continue
+        _ledger_upsert_locked(
+            source, origin_id,
+            title=e.get("title") or None,
+            artist=e.get("artist") or None,
+            origin_url=e.get("origin_url") or None,
+            downloaded_at=e.get("added_at"),
+            state="present", inferred=True)
+        known.add((source, origin_id))
+        changed = True
+    # done jobs still in the queue are newer evidence than history
+    # rows, so they are read first; history is newest-first, so the
+    # first row seen for a track is its most recent download.
+    done_rows = [j for j in queue if j.get("status") == "done"]
+    done_rows += [j for j in history if j.get("status") == "done"]
+    for j in done_rows:
+        key = (j.get("source"), j.get("origin_id"))
+        if not key[0] or not key[1]:
+            continue
+        if key in known or key in library_keys:
+            continue
+        _ledger_upsert_locked(
+            key[0], key[1],
+            title=j.get("title") or None,
+            origin_url=j.get("origin_url") or None,
+            downloaded_at=j.get("finished_at") or j.get("added_at"),
+            deleted_at=now_iso(), state="deleted", inferred=True)
+        known.add(key)
+        changed = True
+    return changed
 
 
 def _parse_iso(s):
@@ -1018,7 +1213,14 @@ def process_job(job):
         with state_lock:
             if not any(e["id"] == entry["id"] for e in library):
                 library.append(entry)
+            # ledger the successful download in the same breath
+            # (1.2.0): present, tombstone cleared. completion is
+            # the only thing that flips a tombstone back -- an
+            # explicit redownload that fails or is cancelled below
+            # leaves the deleted state standing.
+            _ledger_record_present_locked(entry)
         save_library()
+        save_ledger()
         set_job(job_id, status="done", finished_at=now_iso(),
                 tag_source=tag_source)
     except _Cancelled:
@@ -1033,6 +1235,9 @@ def process_job(job):
     except Exception as e:
         set_job(job_id, status="failed", error=str(e)[:300],
                 finished_at=now_iso())
+        # no ledger write on failure (1.2.0): a failed download is
+        # not "handled" -- it stays retryable, and a tombstone an
+        # explicit redownload was trying to lift stays deleted.
         # clean partial output: remove mp3/jpg for this origin id
         _remove_partial_files(source, origin_id)
     finally:
@@ -1061,6 +1266,87 @@ def worker_loop():
             time.sleep(5)
         else:
             time.sleep(2)
+
+
+def _plan_enqueue(entries, source, present_keys, active_keys, seed_ids,
+                  deleted, explicit):
+    """Classify one submission's expanded entries against what is
+    already handled, BEFORE the batch cap applies (oz, Dec 11, 2026).
+
+    entries: [{"id", "title", "url"}] from a playlist expansion or a
+    single-track submission. present_keys / active_keys: sets of
+    (source, origin_id) in the library / in the queue as queued,
+    downloading or tagging. seed_ids: suno seed clip ids (present
+    in the seed library). deleted: {(source, origin_id): ledger
+    entry} for tombstoned tracks. explicit: the caller says this
+    one track was deliberately picked (see _enqueue); it bypasses
+    the tombstone skip, and only ever for a single-entry submission
+    -- a bulk submission cannot consent on behalf of every track
+    in it, so the flag is ignored when len(entries) != 1.
+
+    Returns (to_queue, counts): to_queue is the entries to turn
+    into jobs (at most PLAYLIST_BATCH_CAP); counts has
+      queued          len(to_queue)
+      skipped         entries not queued for a filter reason
+                      (present, already queued, deleted, duplicate
+                      within the submission, or no id) -- truncated
+                      entries are NOT counted here
+      skipped_present unique tracks already here (library or seed)
+      truncated       unique queueable tracks left over past the
+                      batch cap; resubmit to page to them
+      skipped_deleted unique tombstoned tracks, as
+                      {id, title, source, origin_url} where id is
+                      the ORIGIN id -- exactly what an explicit
+                      redownload submission sends back
+    Filtering runs over the whole expansion, not just the first
+    batch, so skipped_present / skipped_deleted describe the whole
+    playlist even when the cap fills early."""
+    bypass_deleted = bool(explicit) and len(entries) == 1
+    to_queue = []
+    skipped = 0
+    skipped_present = 0
+    truncated = 0
+    skipped_deleted = []
+    seen = set()
+    for e in entries:
+        origin_id = e.get("id")
+        if not origin_id:
+            skipped += 1
+            continue
+        key = (source, origin_id)
+        if key in seen:
+            # duplicate within one submission: the first occurrence
+            # already classified it; this one is just skipped.
+            skipped += 1
+            continue
+        seen.add(key)
+        if key in present_keys or origin_id in seed_ids:
+            skipped += 1
+            skipped_present += 1
+            continue
+        if key in active_keys:
+            skipped += 1
+            continue
+        tombstone = deleted.get(key)
+        if tombstone is not None and not bypass_deleted:
+            skipped += 1
+            skipped_deleted.append({
+                "id": origin_id,
+                "title": tombstone.get("title") or e.get("title") or "",
+                "source": source,
+                "origin_url": tombstone.get("origin_url")
+                              or e.get("url") or "",
+            })
+            continue
+        if len(to_queue) >= PLAYLIST_BATCH_CAP:
+            truncated += 1
+            continue
+        to_queue.append(e)
+    counts = {"queued": len(to_queue), "skipped": skipped,
+              "skipped_present": skipped_present,
+              "truncated": truncated,
+              "skipped_deleted": skipped_deleted}
+    return to_queue, counts
 
 
 # ---------------------------------------------------------------- HTTP
@@ -1399,7 +1685,11 @@ class Handler(BaseHTTPRequestHandler):
                 if "429" in err:
                     return self._json(429, {"error": "youtube rate-limited, retry in a bit"})
                 return self._json(502, {"error": "playlist lookup failed"})
-            for r in results[:200]:
+            # no [:200] slice here (1.2.0): the 200 cap is a
+            # per-submission batch applied AFTER filtering in
+            # _plan_enqueue, so the whole expansion is classified
+            # and resubmitting pages through the rest.
+            for r in results:
                 entries.append({"id": r.get("id"),
                                 "title": r.get("title", ""),
                                 "url": r.get("webpage_url", "")})
@@ -1414,44 +1704,64 @@ class Handler(BaseHTTPRequestHandler):
             entries.append({"id": origin_id, "title": title, "url": origin_url})
         else:
             return self._json(400, {"error": "missing id or playlist_url"})
-        queued, skipped = 0, 0
-        with state_lock:
-            done_ids = {"%s:%s" % (e.get("source"), e["id"].split(":", 1)[-1])
-                        for e in library}
-            active = {(j["source"], j["origin_id"]) for j in queue
-                      if j.get("status") in ("queued", "downloading", "tagging")}
+        # explicit (1.2.0): "this one track, deliberately" -- the
+        # ui sends it for a single search-result queue click and for
+        # the redownload button on a skipped-deleted flag, and does
+        # NOT send it for multi-select batches or playlist urls.
+        # the server cannot tell a multi-select item from a single
+        # click (both are one {source, id} call per track), so the
+        # flag is the distinction; without it every path filters
+        # tombstoned tracks out. _plan_enqueue honours it only for
+        # a single-entry submission, so sending it with a playlist
+        # url is safe: a one-track expansion (a pasted song link)
+        # counts as deliberate, a real playlist stays filtered.
+        explicit = bool(data.get("explicit"))
         seed_ids = seed_clip_ids() if source == "suno" else set()
-        for e in entries:
-            if not e["id"]:
-                skipped += 1
-                continue
-            key = (source, e["id"])
-            done_key = "%s:%s" % (source, e["id"])
-            if done_key in done_ids or key in active or e["id"] in seed_ids:
-                skipped += 1
-                continue
-            job = {
-                "job_id": "%s-%s" % (int(time.time() * 1000),
-                                     hashlib.sha256(
-                                         (source + e["id"]).encode()).hexdigest()[:8]),
-                "source": source, "origin_id": e["id"],
-                "title": e.get("title", ""), "origin_url": e.get("url", ""),
-                "album": album_name,
-                "status": "queued", "error": None,
-                "added_at": now_iso(), "finished_at": None,
-                "tag_source": None,
-            }
-            with state_lock:
-                queue.append(job)
-                active.add(key)
-            queued += 1
+        with state_lock:
+            present_keys = set()
+            for e in library:
+                e_source = e.get("source")
+                prefix_source, origin_id = _split_library_id(e.get("id"))
+                e_source = e_source or prefix_source
+                if e_source and origin_id:
+                    present_keys.add((e_source, origin_id))
+            active_keys = {(j["source"], j["origin_id"]) for j in queue
+                           if j.get("status") in ("queued", "downloading",
+                                                  "tagging")}
+            deleted = {(e.get("source"), e.get("origin_id")): dict(e)
+                       for e in ledger if e.get("state") == "deleted"}
+            to_queue, counts = _plan_enqueue(
+                entries, source, present_keys, active_keys, seed_ids,
+                deleted, explicit)
+            for e in to_queue:
+                queue.append({
+                    "job_id": "%s-%s" % (
+                        int(time.time() * 1000),
+                        hashlib.sha256(
+                            (source + e["id"]).encode()).hexdigest()[:8]),
+                    "source": source, "origin_id": e["id"],
+                    "title": e.get("title", ""),
+                    "origin_url": e.get("url", ""),
+                    "album": album_name,
+                    "status": "queued", "error": None,
+                    "added_at": now_iso(), "finished_at": None,
+                    "tag_source": None,
+                })
         save_queue()
+        # additive response fields (1.2.0): truncated /
+        # skipped_present / skipped_deleted ride along on every
+        # enqueue response; the pre-1.2.0 fields keep their meaning.
         if playlist_url:
-            return self._json(200, {"queued": queued, "skipped": skipped})
-        if queued == 0:
-            return self._json(200, {"status": "already", "skipped": skipped})
-        return self._json(200, {"status": "queued", "queued": queued,
-                                "skipped": skipped})
+            return self._json(200, counts)
+        if counts["queued"] == 0:
+            # "deleted" (new) vs "already" (unchanged): the track
+            # was downloaded before and deliberately deleted, and
+            # this submission did not say explicit. skipped_deleted
+            # carries what the ui needs to flag it + offer the
+            # redownload click.
+            status = "deleted" if counts["skipped_deleted"] else "already"
+            return self._json(200, dict(counts, status=status))
+        return self._json(200, dict(counts, status="queued"))
 
     def _retry(self):
         data = self._body()
@@ -1510,7 +1820,11 @@ class Handler(BaseHTTPRequestHandler):
                     break
         if entry is None:
             # seed tracks are never in library.json, so this also
-            # guards them: only service-library downloads are deletable.
+            # guards them: only service-library downloads are
+            # deletable. a track that is only in the ledger/history
+            # (already deleted, or inferred deleted at backfill) is
+            # likewise 404 -- delete acts on the library, and there
+            # is nothing left to delete.
             return self._json(404, {"error": "not in library"})
         mp3_path = self._entry_file(entry.get("audio_url"))
         if mp3_path is None:
@@ -1525,10 +1839,47 @@ class Handler(BaseHTTPRequestHandler):
                     deleted.append(os.path.basename(p))
                 except OSError:
                     pass
+        # 1.2.0: delete is also a statement about the future. purge
+        # the track's download-history rows, and tombstone it in
+        # the ledger so a playlist resubmit skips it instead of
+        # silently redownloading it (the ui flags skipped-deleted
+        # tracks; bringing one back takes an explicit click).
+        source = entry.get("source")
+        prefix_source, origin_id = _split_library_id(lib_id)
+        source = source or prefix_source
         with state_lock:
             library[:] = [e for e in library if e.get("id") != lib_id]
+            history_before = len(history)
+            history[:] = [j for j in history
+                          if not (j.get("source") == source
+                                  and j.get("origin_id") == origin_id)]
+            history_purged = history_before - len(history)
+            # a done job still in the active queue would sweep into
+            # history within the hour and resurrect the row just
+            # purged, so done rows for this track go too. queued /
+            # downloading / failed rows are left alone: they are
+            # live work or retryable failures, not history.
+            queue_before = len(queue)
+            queue[:] = [j for j in queue
+                        if not (j.get("status") == "done"
+                                and j.get("source") == source
+                                and j.get("origin_id") == origin_id)]
+            queue_purged = queue_before - len(queue)
+            if source and origin_id:
+                _ledger_upsert_locked(
+                    source, origin_id,
+                    title=entry.get("title") or None,
+                    artist=entry.get("artist") or None,
+                    origin_url=entry.get("origin_url") or None,
+                    downloaded_at=entry.get("added_at"),
+                    deleted_at=now_iso(), state="deleted")
         save_library()
-        self._json(200, {"ok": True, "id": lib_id, "deleted": deleted})
+        save_history()
+        save_queue()
+        save_ledger()
+        self._json(200, {"ok": True, "id": lib_id, "deleted": deleted,
+                         "history_purged": history_purged,
+                         "queue_purged": queue_purged})
 
     def _clear_done(self):
         # the body, if any, is drained so a keep-alive connection is

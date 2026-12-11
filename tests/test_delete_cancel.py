@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""delete + cancel tests for retention-pond 1.1.0.
+"""delete + cancel tests for retention-pond 1.2.0.
 
 Starts the real app.py in a temp dir with test-only credentials
 (the passcode and session secret below are invented for this test and
@@ -219,9 +219,9 @@ class DeleteCancelTest(unittest.TestCase):
         self.fail("timed out waiting for: " + what)
 
     # -- tests
-    def test_a_status_reports_1_1_0(self):
+    def test_a_status_reports_1_2_0(self):
         _, body = self._get("/api/status", auth=False)
-        self.assertEqual(json.loads(body).get("version"), "1.1.0")
+        self.assertEqual(json.loads(body).get("version"), "1.2.0")
 
     def test_b_delete_removes_entry_and_files(self):
         yt_dir = os.path.join(self.audio, "youtube")
