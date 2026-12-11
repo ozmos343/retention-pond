@@ -190,8 +190,9 @@ def save_ledger():
 # the ui's redownload click -- brings one back. the tombstone
 # flips back to present only when that redownload COMPLETES; a
 # failed or cancelled attempt leaves it standing. failed downloads
-# are never ledgered as handled (oz undecided on failed-download
-# policy, Dec 11, 2026 -- current retry behaviour stands).
+# are never ledgered as handled: oz decided Dec 11, 2026 that
+# failed downloads retry on resubmit, so a failure records nothing
+# and the next submission queues the track again.
 LIBRARY_ID_PREFIX = {"youtube": "yt", "soundcloud": "sc", "suno": "suno"}
 PREFIX_SOURCE = {v: k for k, v in LIBRARY_ID_PREFIX.items()}
 
