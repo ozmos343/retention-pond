@@ -69,6 +69,10 @@ if os.path.exists(_env_path):
 PASSCODE_SHA256 = ENV.get("PASSCODE_SHA256", "")
 SESSION_SECRET = ENV.get("SESSION_SECRET", "unset")
 ACOUSTID_KEY = ENV.get("ACOUSTID_KEY", "")
+# Machine bearer for casu-mcp (Dec 11, 2026): lets the shared MCP
+# server call authed routes without the passcode or session secret.
+# Empty = disabled, cookie auth unchanged.
+POND_MACHINE_TOKEN = ENV.get("POND_MACHINE_TOKEN", "")
 
 # ---------------------------------------------------------------- config
 # retention-pond 1.0.0: the la.playa-isms used to be hardcoded below;
@@ -520,6 +524,12 @@ def session_token():
 
 
 def authed(handler):
+    # Machine bearer (casu-mcp) first: constant-time, only when set.
+    if POND_MACHINE_TOKEN:
+        auth = handler.headers.get("Authorization", "")
+        if auth.startswith("Bearer ") and hmac.compare_digest(
+                auth[len("Bearer "):], POND_MACHINE_TOKEN):
+            return True
     cookie = handler.headers.get("Cookie", "")
     for part in cookie.split(";"):
         part = part.strip()
