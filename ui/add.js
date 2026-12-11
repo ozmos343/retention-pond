@@ -30,8 +30,15 @@
 // leave the queue after ~1h into a download-history list (GET
 // /api/history), with a "clear done" button that moves them there at
 // once (POST /api/clear-done) — history rows play through the same
-// anchor path, or carry no play control when the track was deleted
-// from the library.
+// anchor path and carry the same delete button while their track is
+// still in the library, or carry no play control (and no delete
+// button) when the track was already deleted from the library.
+// a playlist submission queues one batch of at most 200: the status
+// line says how many were truncated past the batch (submit again to
+// queue the next batch) and how many were already present, and
+// tracks that were previously downloaded and deleted come back as
+// flagged rows with a redownload button instead of being silently
+// re-queued — redownloading one is an explicit single-track submit.
 (function () {
   var currentDestroy = null;
   function initAdd() {
@@ -59,6 +66,16 @@
   var queueEl = document.getElementById('add-queue-list');
   var clearDoneBtn = document.getElementById('add-clear-done');
   var historyEl = document.getElementById('add-history-list');
+  // flagged previously-deleted rows from the last playlist submission
+  // render here. the fragment (add.html) carries the container; build
+  // it if an older embed's markup predates it, right under the status
+  // line where the submission result is reported.
+  var skippedEl = document.getElementById('add-skipped-deleted');
+  if (!skippedEl && statusEl && statusEl.parentNode) {
+    skippedEl = document.createElement('div');
+    skippedEl.id = 'add-skipped-deleted';
+    statusEl.parentNode.insertBefore(skippedEl, statusEl.nextSibling);
+  }
 
   var authed = false;
   var queueTimer = null;
@@ -225,6 +242,17 @@
   // lookup failed, ...) — show those instead of a misleading
   // "queued 0 tracks". the input clears on success and stays on error
   // so the url can be fixed.
+  //
+  // a collection queues one batch of at most 200 tracks per
+  // submission. the response says what did not queue: truncated is
+  // how many are left past this batch (submitting the same link
+  // again queues the next batch — present/deleted tracks are
+  // filtered first, so resubmitting advances), skipped_present is
+  // how many are already in the library, and skipped_deleted lists
+  // tracks that were downloaded before and deliberately deleted.
+  // deleted tracks are NOT re-queued by a playlist submission: each
+  // one renders as a flagged row with its own redownload button, so
+  // bringing one back is always an explicit single-track choice.
   function enqueueUrl(q) {
     var source = inferSource(q);
     goBtn.disabled = true;
@@ -243,11 +271,24 @@
         setStatus(d.error);
       } else {
         var n = d.queued || 0;
-        var skipped = d.skipped || 0;
+        // skipped_present is the precise count; older responses only
+        // carry the lumped skipped. never add the two together.
+        var present = typeof d.skipped_present === 'number' ? d.skipped_present : (d.skipped || 0);
+        var deleted = Array.isArray(d.skipped_deleted) ? d.skipped_deleted : [];
+        var truncated = d.truncated || 0;
+        var kind = collectionKind(q, source);
         var msg = 'queued ' + n + ' track' + (n === 1 ? '' : 's');
-        if (n !== 1) msg += ' from the ' + collectionKind(q, source);
-        if (skipped) msg += ' (' + skipped + ' already in the library)';
+        if (n !== 1) msg += ' from the ' + kind;
+        var notes = [];
+        if (present) notes.push(present + ' already in the library');
+        if (deleted.length) notes.push(deleted.length + ' previously deleted — flagged below');
+        if (notes.length) msg += ' (' + notes.join('; ') + ')';
+        if (truncated) {
+          msg += ' — ' + truncated + ' more in this ' + kind
+            + '; submit again to queue the next batch';
+        }
         setStatus(msg + '.');
+        renderSkippedDeleted(deleted);
         if (qInput) qInput.value = '';
       }
       refreshQueue();
@@ -255,6 +296,85 @@
       goBtn.disabled = false;
       if (e && e.message === 'auth') return;
       setStatus('could not read that link — check the url.');
+    });
+  }
+
+  // the flagged previously-deleted rows from the last playlist
+  // submission. each submission replaces the list (an empty list
+  // clears it); a row leaves only when its redownload succeeds, so a
+  // failed redownload keeps the flag up for another try.
+  function renderSkippedDeleted(items) {
+    if (!skippedEl) return;
+    skippedEl.innerHTML = '';
+    if (!items.length) return;
+    var ul = document.createElement('ul');
+    ul.className = 'r-deleted-list';
+    items.forEach(function (it) {
+      var li = document.createElement('li');
+      li.className = 'r-deleted-row';
+      var name = document.createElement('span');
+      name.className = 'r-deleted-name';
+      name.textContent = (it.title || it.id) + (it.source ? ' · ' + it.source : '')
+        + ' — previously downloaded, deleted — redownload?';
+      li.appendChild(name);
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'r-redownload';
+      b.textContent = 'redownload';
+      b.addEventListener('click', function () { redownload(it, b, li); });
+      li.appendChild(b);
+      ul.appendChild(li);
+    });
+    skippedEl.appendChild(ul);
+  }
+
+  // redownloading a flagged track is an explicit single-track
+  // submission: the same payload shape as queueing one search result
+  // (source / id / title / url), with url set to the track's
+  // origin_url, plus explicit:true so the service bypasses the
+  // deleted-track skip that a playlist submission honours. the
+  // origin_url is also sent under its own name, as the service
+  // reports it in skipped_deleted. on success the flag clears; on
+  // failure the service's error shows verbatim and the flag stays.
+  function redownload(it, btn, li) {
+    if (!authed) return;
+    btn.disabled = true;
+    btn.textContent = 'queuing…';
+    svc('/api/enqueue', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        source: it.source,
+        id: it.id,
+        title: it.title,
+        url: it.origin_url || null,
+        origin_url: it.origin_url || null,
+        explicit: true,
+      }),
+    }).then(function (r) {
+      if (r.status === 401) { showPass(); throw new Error('auth'); }
+      return r.json().then(function (d) { return { status: r.status, body: d }; });
+    }).then(function (res) {
+      var d = res.body || {};
+      if (d.error) {
+        setStatus(d.error);
+        btn.disabled = false;
+        btn.textContent = 'redownload';
+        return;
+      }
+      if (li && li.parentNode) li.parentNode.removeChild(li);
+      if (skippedEl && !skippedEl.querySelector('.r-deleted-row')) skippedEl.innerHTML = '';
+      if (d.status === 'already') {
+        setStatus('already in the library — not queued again.');
+      } else {
+        setStatus('queued: ' + (it.title || it.id) + ' — watch it below.');
+      }
+      refreshQueue();
+    }).catch(function (e) {
+      if (e && e.message === 'auth') { btn.disabled = false; btn.textContent = 'redownload'; return; }
+      btn.disabled = false;
+      btn.textContent = 'redownload';
+      setStatus('could not queue it — try again.');
     });
   }
 
@@ -433,22 +553,32 @@
 
   // ---- enqueue: one result, or a batch from multi-select ---------------
   // the service takes one job per call; a batch is one call per item.
-  // returns a promise of 'queued' | 'already' | 'failed'.
-  function enqueueItem(it, source) {
+  // tapping queue on one result is an explicit single-track choice,
+  // so it sends explicit:true — a track that was downloaded before
+  // and deleted queues again instead of being skipped the way a
+  // playlist submission skips it. a multi-select batch is bulk, not
+  // single-track consent: it sends no explicit flag, so previously
+  // deleted picks come back 'deleted' and get flagged for an
+  // individual redownload click instead of silently re-queuing.
+  // returns a promise of 'queued' | 'already' | 'deleted' | 'failed'.
+  function enqueueItem(it, source, explicit) {
+    var body = {
+      source: source,
+      id: it.id,
+      title: it.title,
+      url: it.url || null,
+    };
+    if (explicit) body.explicit = true;
     return svc('/api/enqueue', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        source: source,
-        id: it.id,
-        title: it.title,
-        url: it.url || null,
-      }),
+      body: JSON.stringify(body),
     }).then(function (r) {
       if (r.status === 401) { showPass(); throw new Error('auth'); }
       return r.json();
     }).then(function (d) {
       if (d && d.status === 'already') return 'already';
+      if (d && d.status === 'deleted') return 'deleted';
       return 'queued';
     }).catch(function (e) {
       if (e && e.message === 'auth') throw e;
@@ -460,7 +590,7 @@
     if (!authed) return;
     btn.disabled = true;
     btn.textContent = 'queuing…';
-    enqueueItem(it, source).then(function (out) {
+    enqueueItem(it, source, true).then(function (out) {
       if (out === 'already') {
         btn.textContent = 'in library';
         setStatus('already in the library — not queued again.');
@@ -527,20 +657,31 @@
     selQueueBtn.disabled = true;
     selQueueBtn.textContent = 'queuing…';
     setStatus('queuing ' + keys.length + ' track' + (keys.length === 1 ? '' : 's') + '…');
-    Promise.all(keys.map(function (k) {
-      var it = selected[k];
-      return enqueueItem(it, it.source);
+    var picked = keys.map(function (k) { return selected[k]; });
+    Promise.all(picked.map(function (it) {
+      return enqueueItem(it, it.source, false);
     })).then(function (outs) {
       var queued = outs.filter(function (o) { return o === 'queued'; }).length;
       var already = outs.filter(function (o) { return o === 'already'; }).length;
-      var failed = outs.length - queued - already;
+      var deletedItems = picked.filter(function (it, i) { return outs[i] === 'deleted'; });
+      var failed = outs.length - queued - already - deletedItems.length;
       var msg = 'queued ' + queued + ' track' + (queued === 1 ? '' : 's');
-      if (already) msg += ' (' + already + ' already in the library)';
+      var notes = [];
+      if (already) notes.push(already + ' already in the library');
+      if (deletedItems.length) {
+        notes.push(deletedItems.length + ' previously deleted — flagged below');
+      }
+      if (notes.length) msg += ' (' + notes.join('; ') + ')';
       if (failed) msg += ' — ' + failed + ' failed, try them again';
       setStatus(msg + '.');
-      keys.forEach(function (k) {
+      renderSkippedDeleted(deletedItems.map(function (it) {
+        return { id: it.id, title: it.title, source: it.source, origin_url: it.url || null };
+      }));
+      keys.forEach(function (k, i) {
         var btn = resultsEl.querySelector('li[data-key="' + k + '"] button');
-        if (btn) { btn.textContent = 'queued'; btn.disabled = true; }
+        if (!btn || outs[i] === 'deleted' || outs[i] === 'failed') return;
+        btn.textContent = outs[i] === 'already' ? 'in library' : 'queued';
+        btn.disabled = true;
       });
       exitSelectMode();
       selQueueBtn.textContent = 'queue selected';
@@ -625,11 +766,16 @@
       if (!r.ok) throw new Error('library fetch failed');
       return r.json();
     }).then(function (lib) {
-      var items = (Array.isArray(lib) ? lib : []).slice().sort(function (a, b) {
+      var sorted = (Array.isArray(lib) ? lib : []).slice().sort(function (a, b) {
         return String(b.added_at || '').localeCompare(String(a.added_at || ''));
-      }).slice(0, 50);
+      });
+      // recently-added shows the newest 50, but the id map keeps the
+      // whole library: a history (or done queue) row whose track is
+      // older than the newest 50 is still in the library, and still
+      // gets its play anchor and delete button.
+      var items = sorted.slice(0, 50);
       libraryById = {};
-      items.forEach(function (e) { libraryById[e.id] = e; });
+      sorted.forEach(function (e) { libraryById[e.id] = e; });
       if (!items.length) {
         recentEl.innerHTML = '<li><span class="sub">nothing added yet — search above and queue a track.</span></li>';
       } else {
@@ -655,6 +801,12 @@
   }
 
   // ---- delete a library entry -------------------------------------------
+  // one flow for both surfaces: recently-added rows and history rows
+  // whose track is still in the library carry the same button, the
+  // same confirm wording, and the same POST /api/delete. the service
+  // also purges the track's history entries and tombstones it in the
+  // download ledger, so a later playlist submission flags it instead
+  // of re-downloading it.
   // the delete button lives inside a player track row (ul.tracks), so
   // its handler stops propagation: without that, the player's delegated
   // tap handler would play the track when the button is clicked. the
@@ -693,12 +845,28 @@
         return;
       }
       if (li && li.parentNode) li.parentNode.removeChild(li);
+      // the same track can sit in both lists: deleting from history
+      // takes the recently-added row with it (and the count follows),
+      // deleting from recently-added takes the history row — removed
+      // here at once, then history re-reads from the service, which
+      // purged its entries on delete, so no no-play ghost row is
+      // left behind either way.
+      [recentEl, historyEl].forEach(function (container) {
+        if (!container) return;
+        Array.prototype.forEach.call(
+          container.querySelectorAll('.r-del[data-id="' + id + '"]'),
+          function (other) {
+            var row = other.closest('li');
+            if (row && row.parentNode) row.parentNode.removeChild(row);
+          });
+      });
       delete libraryById[id];
       updateRecentCount();
       if (recentEl && !recentEl.querySelector('li a.t')) {
         recentEl.innerHTML = '<li><span class="sub">nothing added yet — search above and queue a track.</span></li>';
       }
       setStatus('deleted ' + (title || id) + '.');
+      refreshHistory();
     }).catch(function (e) {
       if (e && e.message === 'auth') return;
       btn.disabled = false;
@@ -712,9 +880,14 @@
   // them on queue read) into GET /api/history, newest first. rows
   // play through the same shared anchor as done queue rows — looked
   // up in the library by source + origin id, exactly like a done
-  // queue row. if the track was later deleted from the library the
-  // entry has nothing to resolve to, so the row is a plain name with
-  // no play control rather than a link to a dead file.
+  // queue row — and, while the track is still in the library, carry
+  // the same delete button as a recently-added row. if the track
+  // was later deleted from the library the entry has nothing to
+  // resolve to, so the row is a plain name with no play control and
+  // no delete button rather than a link to a dead file. (deleting
+  // now purges the history entries server-side, so such ghost rows
+  // are leftovers from before that; there is no history-entry
+  // delete of their own.)
   function refreshHistory() {
     if (!authed || !historyEl) return;
     svc('/api/history').then(function (r) {
@@ -748,8 +921,17 @@
         st.className = 'st done';
         st.textContent = 'done';
         li.appendChild(st);
+        if (entry) {
+          var del = document.createElement('button');
+          del.type = 'button';
+          del.className = 'r-del';
+          del.setAttribute('data-id', entry.id);
+          del.textContent = 'delete';
+          li.appendChild(del);
+        }
         historyEl.appendChild(li);
       });
+      bindDeleteButtons(historyEl);
       if (window.__playerRegisterRows) window.__playerRegisterRows(historyEl);
     }).catch(function (e) {
       if (e && e.message === 'auth') return;

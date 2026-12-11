@@ -12,8 +12,14 @@ artifacts.
   type to search youtube + soundcloud), paged search with load-more per
   section, multi-select batch queue, live queue + retry, disk meter
   (30s poll), passcode gate, recently-added from the service's public
-  `/api/library.json`. delete buttons on the recently-added rows
-  (confirm, then `POST /api/delete`), cancel buttons on queued /
+  `/api/library.json` (newest 50 shown; the id map keeps the whole
+  library so older history rows still resolve). delete buttons on the
+  recently-added rows and on download-history rows whose track is
+  still in the library (same confirm, then `POST /api/delete` — the
+  service also purges the track's history entries and tombstones it
+  in the download ledger; deleting from either list removes the row
+  from both, updates the count, and re-reads history so no no-play
+  ghost row remains), cancel buttons on queued /
   downloading / tagging queue rows (`POST /api/cancel`, with a
   cancelling badge while a running job is abandoned), and done queue
   rows play through the same anchor + player-registry path as
@@ -22,11 +28,27 @@ artifacts.
   the player's delegated tap handler wires it in the embed. done jobs
   leave the queue after ~1h into a download-history section
   (`GET /api/history`, newest first; rows play through the same shared
-  anchor, or carry no play control when the track was deleted from the
-  library) with a "clear done" button on the queue, visible while done
+  anchor, or carry no play control and no delete button when the track
+  was already deleted from the library) with a "clear done" button on
+  the queue, visible while done
   rows exist (`POST /api/clear-done` — done rows leave the queue and
   appear in history without a reload; the service's error string shows
-  verbatim on failure). the
+  verbatim on failure). a playlist / album / set submission queues one
+  batch of at most 200: the status line reports `truncated` ("— N more
+  in this playlist; submit again to queue the next batch" — resubmitting
+  advances, since present/deleted tracks are filtered before the batch
+  is taken) and `skipped_present` ("N already in the library"), and
+  each `skipped_deleted` track (downloaded before, deliberately
+  deleted, so a playlist submission never silently re-queues it)
+  renders as a flagged "previously downloaded, deleted — redownload?"
+  row under the status line. its redownload button submits that single
+  track explicitly — `{source, id, title, url: origin_url, origin_url,
+  explicit: true}` to `POST /api/enqueue` — clearing the flag on
+  success and keeping it, with the service's error verbatim, on
+  failure. queueing one search result is likewise an explicit
+  single-track submit and sends `explicit: true`; a multi-select
+  batch is bulk, sends no explicit flag, and previously deleted picks
+  come back flagged the same way instead of silently re-queuing. the
   service url comes from the page's `data-service` attribute and
   nothing else. it auto-runs on a full load and exposes
   `window.__spaAdd` (`init` / `destroy`) for the player's in-app
@@ -57,7 +79,13 @@ artifacts.
   plus the download-history section (rows play through the shared
   anchor, deleted-track rows carry no play control) and clear-done
   (calls the endpoint, moves rows to history, hides with no done
-  rows left, error display). pass the built standalone page as the
+  rows left, error display), plus history delete (button only while
+  the track is in the library, confirm gate, both lists' rows and
+  the count update, recent delete refreshes history) and playlist
+  batches (truncated / skipped-present status wording, flagged
+  skipped-deleted rows, redownload payload + flag clears on success
+  / stays with the verbatim error on failure, explicit search-queue
+  payload). pass the built standalone page as the
   second argument (`node test.js ../add.js <path>/index.html`) to run
   the built-page checks too — the default path is stale and they
   otherwise skip.
@@ -90,3 +118,15 @@ the client only uses the frozen contract (design §2.2): `GET
 (job id), `GET /api/history` (download history, newest first),
 `POST /api/clear-done` (move all done jobs to history now). it shows
 the service's error strings verbatim.
+
+enqueue shapes: a pasted collection is `{source, playlist_url}` and
+queues one batch of at most 200; its response carries `queued`,
+`skipped` (legacy lumped count), `truncated` (left past this batch —
+submit again for the next), `skipped_present` (already in the
+library) and `skipped_deleted` (`[{id, title, source, origin_url}]`,
+previously downloaded and deleted — flagged in the ui, never
+auto-re-queued). a single track is `{source, id, title, url,
+explicit: true}` (redownloads also send `origin_url`, with `url` set
+to it); `explicit: true` bypasses the deleted-track skip.
+`POST /api/delete` with `{id}` removes the library entry, purges its
+history entries, and tombstones it in the download ledger.

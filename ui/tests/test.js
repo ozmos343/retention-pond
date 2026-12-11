@@ -44,6 +44,21 @@
 //    rows exist) calls POST /api/clear-done, the done rows leave the
 //    queue and appear in history without a reload, and a service
 //    error shows verbatim with the rows kept.
+// plus the dec 11 playlist/delete checks:
+// 10. history delete: a history row whose track is still in the
+//    library carries the same confirm-gated delete button as a
+//    recently-added row; deleting from history removes both rows
+//    and updates the count, deleting from recently-added refreshes
+//    history so no ghost row remains, and a ghost row (track gone)
+//    has no delete button.
+// 11. playlist batches: the status line surfaces truncated ("submit
+//    again to queue the next batch") and skipped_present, and
+//    skipped_deleted renders flagged "previously downloaded,
+//    deleted — redownload?" rows whose redownload button submits
+//    the single track explicitly (origin_url + explicit:true),
+//    clearing the flag on success and keeping it, with the
+//    service's error verbatim, on failure. queueing one search
+//    result is likewise an explicit single-track submit.
 const fs = require('fs');
 const path = require('path');
 const { JSDOM } = require('jsdom');
@@ -63,6 +78,7 @@ const html = `<!DOCTYPE html><html><body>
     <button id="add-select-toggle" hidden>select multiple</button>
     <div id="add-selbar" hidden><span id="add-sel-count"></span><button id="add-sel-queue"></button><button id="add-sel-cancel"></button></div>
     <div id="add-status"></div>
+    <div id="add-skipped-deleted"></div>
     <div id="add-results"></div>
     <ul id="add-queue-list" class="tracks"></ul>
     <button id="add-clear-done" hidden>clear done</button>
@@ -110,25 +126,35 @@ function historyFixture() {
 }
 
 // mock is per-dom: { queue, history, calls, deleteResp, cancelOverride,
-// clearDoneResp }.
-// deleteResp / cancelOverride / clearDoneResp are optional functions
-// taking the parsed body and returning { status, body }; without them
-// the mock mirrors the service: delete succeeds for any id, cancel
-// drops queued/failed jobs at once, flags downloading/tagging ones
-// "cancelling", and refuses done jobs with 400; clear-done moves all
-// done jobs from the queue into history and reports the count.
+// clearDoneResp, enqueueResp, historyFetches }.
+// deleteResp / cancelOverride / clearDoneResp / enqueueResp are
+// optional functions taking the parsed body and returning
+// { status, body }; without them the mock mirrors the service:
+// delete succeeds for any id and purges that track's history
+// entries (the ledger tombstone is server-side and invisible here),
+// cancel drops queued/failed jobs at once, flags
+// downloading/tagging ones "cancelling", and refuses done jobs with
+// 400; clear-done moves all done jobs from the queue into history
+// and reports the count. every POST is recorded in mock.calls;
+// historyFetches counts GET /api/history so a test can prove a
+// delete refreshed history rather than only removing the row.
+function libIdForJob(job) {
+  const prefix = { youtube: 'yt:', soundcloud: 'sc:', suno: 'suno:' }[job.source] || '';
+  return prefix + (job.origin_id || '');
+}
 function makeFetch(mock) {
   mock = mock || {};
   if (!mock.queue) mock.queue = [];
   if (!mock.history) mock.history = [];
   if (!mock.calls) mock.calls = [];
+  if (!mock.historyFetches) mock.historyFetches = 0;
   return async (url, opts) => {
     const u = String(url);
     const ok = (body, status = 200) => ({ ok: status < 300, status, json: async () => body });
     if (u.includes('/api/status')) return ok({ disk: { total_bytes: 30000000000, free_bytes: 13000000000 } });
     if (u.includes('/api/library.json')) return ok(libraryFixture);
     if (u.includes('/api/queue')) return ok({ jobs: mock.queue });
-    if (u.includes('/api/history')) return ok(mock.history);
+    if (u.includes('/api/history')) { mock.historyFetches++; return ok(mock.history); }
     if (u.includes('/api/clear-done') && opts && opts.method === 'POST') {
       const body = JSON.parse(opts.body || '{}');
       mock.calls.push({ path: '/api/clear-done', body });
@@ -148,6 +174,8 @@ function makeFetch(mock) {
         const r = mock.deleteResp(body);
         return ok(r.body, r.status);
       }
+      // the service purges the deleted track's history entries.
+      mock.history = mock.history.filter(j => libIdForJob(j) !== body.id);
       return ok({ ok: true, id: body.id, deleted: [] });
     }
     if (u.includes('/api/cancel') && opts && opts.method === 'POST') {
@@ -178,7 +206,25 @@ function makeFetch(mock) {
     }
     if (u.includes('/api/enqueue') && opts && opts.method === 'POST') {
       const body = JSON.parse(opts.body || '{}');
+      mock.calls.push({ path: '/api/enqueue', body });
+      if (mock.enqueueResp) {
+        const r = mock.enqueueResp(body);
+        if (r) return ok(r.body, r.status);
+      }
       const p = body.playlist_url || '';
+      // a >200 playlist: one batch queued, present + deleted tracks
+      // skipped (deleted ones flagged, not re-queued), the rest
+      // truncated past the batch.
+      if (p.includes('big-playlist')) return ok({
+        queued: 200, skipped: 5, truncated: 150, skipped_present: 3,
+        skipped_deleted: [
+          { id: 'del1', title: 'deleted one', source: 'youtube', origin_url: 'https://youtube.com/watch?v=del1' },
+          { id: 'del2', title: 'deleted two', source: 'soundcloud', origin_url: 'https://soundcloud.com/someone/deleted-two' },
+        ],
+      });
+      if (p.includes('present-only')) return ok({
+        queued: 2, skipped: 3, truncated: 0, skipped_present: 3, skipped_deleted: [],
+      });
       if (p.includes('dedup')) return ok({ queued: 0, skipped: 4 });
       if (p.includes('suno.com/album/')) return ok({ queued: 4, skipped: 0 });
       if (p.includes('/sets/')) return ok({ queued: 2, skipped: 0 });
@@ -387,7 +433,21 @@ function check(name, got, want) {
   rowFor4('queued track').querySelector('button.q-cancel').click();
   await tick(100);
   check('standalone cancel removes the row', rowFor4('queued track'), undefined);
-  // check 6, standalone: delete works the same way.
+  // check 9, standalone: history rows link straight to the mp3, a
+  // deleted-track row carries no play control, and the in-library
+  // row carries a delete button. (before the delete below, which
+  // now purges + refreshes history.)
+  const hRows4 = () => [...doc4.querySelectorAll('#add-history-list > li')];
+  const hRowFor4 = (text) => hRows4().find(li => li.textContent.includes(text));
+  check('standalone history row count', hRows4().length, 2);
+  const histA4 = hRowFor4('recent one').querySelector('a.t');
+  check('standalone history row href is the mp3', histA4.getAttribute('href'), libraryFixture[0].audio_url);
+  check('standalone history row has no data-url', histA4.getAttribute('data-url'), null);
+  check('standalone history in-library row has a delete button', !!hRowFor4('recent one').querySelector('button.r-del'), true);
+  check('standalone deleted-track history row has no play control', hRowFor4('deleted track').querySelector('a.t'), null);
+  check('standalone deleted-track history row has no delete button', hRowFor4('deleted track').querySelector('button.r-del'), null);
+  // check 6, standalone: delete works the same way, and history
+  // refreshes with the deleted track's entry purged — no ghost row.
   const delBtns4 = () => [...doc4.querySelectorAll('#add-recent .r-del')];
   check('standalone delete button on every recent row', delBtns4().length, 2);
   delBtns4()[0].click();
@@ -395,22 +455,138 @@ function check(name, got, want) {
   check('standalone delete calls /api/delete with the row id', JSON.stringify(mock4.calls.filter(c => c.path === '/api/delete').map(c => c.body)), JSON.stringify([{ id: 'yt:abc123' }]));
   check('standalone delete removes the row', doc4.querySelectorAll('#add-recent a.t').length, 1);
   check('standalone delete updates the count', doc4.getElementById('add-recent-count').textContent, '(1 track)');
-  // check 9, standalone: history rows link straight to the mp3, and
-  // a deleted-track row carries no play control.
-  const hRows4 = () => [...doc4.querySelectorAll('#add-history-list > li')];
-  const hRowFor4 = (text) => hRows4().find(li => li.textContent.includes(text));
-  check('standalone history row count', hRows4().length, 2);
-  const histA4 = hRowFor4('recent one').querySelector('a.t');
-  check('standalone history row href is the mp3', histA4.getAttribute('href'), libraryFixture[0].audio_url);
-  check('standalone history row has no data-url', histA4.getAttribute('data-url'), null);
-  check('standalone deleted-track history row has no play control', hRowFor4('deleted track').querySelector('a.t'), null);
+  check('standalone delete leaves no history ghost row', hRowFor4('recent one'), undefined);
+  check('standalone history row count after delete', hRows4().length, 1);
   check('standalone clear-done visible with done rows', doc4.getElementById('add-clear-done').hidden, false);
   doc4.getElementById('add-clear-done').click();
   await tick(100);
   check('standalone clear-done removes the done row', rowFor4('recent one'), undefined);
-  check('standalone clear-done adds it to history', hRows4().length, 3);
+  check('standalone clear-done adds it to history', hRows4().length, 2);
   check('standalone clear-done hidden with no done rows', doc4.getElementById('add-clear-done').hidden, true);
   dom4.window.__spaAdd.destroy();
+
+  // ---- check 10: delete from history, embed mode ------------------------
+  const mock5 = { queue: [], history: historyFixture() };
+  const dom5 = new JSDOM(html, { url: 'https://tunes.casuconsulto.click/add/', runScripts: 'dangerously' });
+  dom5.window.fetch = makeFetch(mock5);
+  dom5.window.__playerRegisterRows = function () {};
+  dom5.window.eval(addJs);
+  await tick(100);
+  const doc5 = dom5.window.document;
+  const status5 = () => doc5.getElementById('add-status').textContent;
+  const hRows5 = () => [...doc5.querySelectorAll('#add-history-list > li')];
+  const hRowFor5 = (text) => hRows5().find(li => li.textContent.includes(text));
+  check('history in-library row has a delete button', !!hRowFor5('recent one').querySelector('button.r-del'), true);
+  check('history delete button carries the library id', hRowFor5('recent one').querySelector('button.r-del').getAttribute('data-id'), 'yt:abc123');
+  check('history ghost row has no delete button', hRowFor5('deleted track').querySelector('button.r-del'), null);
+  check('history ghost row still has no play control', hRowFor5('deleted track').querySelector('a.t'), null);
+  // a dismissed confirm does nothing, same as recently-added.
+  dom5.window.confirm = () => false;
+  hRowFor5('recent one').querySelector('button.r-del').click();
+  await tick(100);
+  check('dismissed history confirm makes no call', mock5.calls.filter(c => c.path === '/api/delete').length, 0);
+  check('dismissed history confirm keeps the row', !!hRowFor5('recent one'), true);
+  // delete from history: row gone, recently-added row gone, count follows.
+  dom5.window.confirm = () => true;
+  hRowFor5('recent one').querySelector('button.r-del').click();
+  await tick(100);
+  check('history delete calls /api/delete with the library id', JSON.stringify(mock5.calls.filter(c => c.path === '/api/delete').map(c => c.body)), JSON.stringify([{ id: 'yt:abc123' }]));
+  check('history delete removes the history row', hRowFor5('recent one'), undefined);
+  check('history delete keeps the ghost row', !!hRowFor5('deleted track'), true);
+  check('history delete removes the recently-added row', doc5.querySelectorAll('#add-recent a.t').length, 1);
+  check('history delete updates the count', doc5.getElementById('add-recent-count').textContent, '(1 track)');
+  check('history delete reports success', status5(), 'deleted recent one.');
+  dom5.window.__spaAdd.destroy();
+
+  // ---- check 10: delete from recently-added refreshes history -----------
+  const mock6 = { queue: [], history: historyFixture() };
+  const dom6 = new JSDOM(html, { url: 'https://tunes.casuconsulto.click/add/', runScripts: 'dangerously' });
+  dom6.window.fetch = makeFetch(mock6);
+  dom6.window.__playerRegisterRows = function () {};
+  dom6.window.confirm = () => true;
+  dom6.window.eval(addJs);
+  await tick(100);
+  const doc6 = dom6.window.document;
+  const hRows6 = () => [...doc6.querySelectorAll('#add-history-list > li')];
+  const hRowFor6 = (text) => hRows6().find(li => li.textContent.includes(text));
+  check('recent-delete setup: history row present', !!hRowFor6('recent one'), true);
+  const historyFetchesBefore = mock6.historyFetches;
+  [...doc6.querySelectorAll('#add-recent .r-del')][0].click();
+  await tick(100);
+  check('recent delete removes the recently-added row', doc6.querySelectorAll('#add-recent a.t').length, 1);
+  check('recent delete refreshes history', mock6.historyFetches > historyFetchesBefore, true);
+  check('recent delete leaves no history ghost row', hRowFor6('recent one'), undefined);
+  check('recent delete keeps other history rows', !!hRowFor6('deleted track'), true);
+  dom6.window.__spaAdd.destroy();
+
+  // ---- check 11: playlist batch status + flagged deleted rows -----------
+  const mock7 = { queue: [], history: [] };
+  const dom7 = new JSDOM(html, { url: 'https://tunes.casuconsulto.click/add/', runScripts: 'dangerously' });
+  dom7.window.fetch = makeFetch(mock7);
+  dom7.window.__playerRegisterRows = function () {};
+  dom7.window.eval(addJs);
+  await tick(100);
+  const doc7 = dom7.window.document;
+  const status7 = () => doc7.getElementById('add-status').textContent;
+  const q7 = doc7.getElementById('add-q');
+  const go7 = doc7.getElementById('add-go');
+  const flagged7 = () => [...doc7.querySelectorAll('#add-skipped-deleted .r-deleted-row')];
+  const flaggedFor7 = (text) => flagged7().find(li => li.textContent.includes(text));
+  q7.value = 'https://www.youtube.com/playlist?list=big-playlist';
+  go7.click();
+  await tick(100);
+  check('truncated + present + deleted status', status7(),
+    'queued 200 tracks from the playlist (3 already in the library; 2 previously deleted — flagged below) — 150 more in this playlist; submit again to queue the next batch.');
+  check('flagged deleted row count', flagged7().length, 2);
+  check('flagged row wording', flaggedFor7('deleted one').querySelector('.r-deleted-name').textContent,
+    'deleted one · youtube — previously downloaded, deleted — redownload?');
+  check('flagged row has a redownload button', flaggedFor7('deleted one').querySelector('button.r-redownload').textContent, 'redownload');
+  // a failed redownload shows the service error verbatim, flag stays.
+  mock7.enqueueResp = (body) => body.explicit
+    ? { status: 400, body: { error: 'redownload refused' } } : null;
+  flaggedFor7('deleted one').querySelector('button.r-redownload').click();
+  await tick(100);
+  check('failed redownload shows the service error', status7(), 'redownload refused');
+  check('failed redownload keeps the flag', flagged7().length, 2);
+  check('failed redownload re-enables the button', flaggedFor7('deleted one').querySelector('button.r-redownload').disabled, false);
+  // a successful redownload submits the single track explicitly and
+  // clears only its own flag.
+  mock7.enqueueResp = null;
+  flaggedFor7('deleted one').querySelector('button.r-redownload').click();
+  await tick(100);
+  const redownloadCalls = mock7.calls.filter(c => c.path === '/api/enqueue' && c.body.explicit);
+  check('redownload payload is the explicit single track',
+    JSON.stringify(redownloadCalls[redownloadCalls.length - 1].body),
+    JSON.stringify({
+      source: 'youtube', id: 'del1', title: 'deleted one',
+      url: 'https://youtube.com/watch?v=del1',
+      origin_url: 'https://youtube.com/watch?v=del1', explicit: true,
+    }));
+  check('successful redownload clears its flag', flaggedFor7('deleted one'), undefined);
+  check('successful redownload keeps the other flag', flagged7().length, 1);
+  check('successful redownload reports queued', status7(), 'queued: deleted one — watch it below.');
+  // the next submission replaces the flags; present-only wording
+  // carries no truncated tail and no deleted note.
+  q7.value = 'https://www.youtube.com/playlist?list=present-only';
+  go7.click();
+  await tick(100);
+  check('present-only status', status7(), 'queued 2 tracks from the playlist (3 already in the library).');
+  check('next submission clears stale flags', flagged7().length, 0);
+  // queueing one search result is an explicit single-track submit too.
+  q7.value = 'tombstone';
+  go7.click();
+  await tick(150);
+  const firstResultBtn = doc7.querySelector('#add-results .r-list li button');
+  firstResultBtn.click();
+  await tick(100);
+  const searchQueueCalls = mock7.calls.filter(c => c.path === '/api/enqueue' && c.body.id === 'yt0');
+  check('search queue payload is explicit',
+    JSON.stringify(searchQueueCalls[searchQueueCalls.length - 1].body),
+    JSON.stringify({
+      source: 'youtube', id: 'yt0', title: 'yt track 0',
+      url: 'https://example.com/yt0', explicit: true,
+    }));
+  dom7.window.__spaAdd.destroy();
 
   // ---- the built standalone page is self-contained ----------------------
   if (fs.existsSync(standalonePath)) {
@@ -426,6 +602,7 @@ function check(name, got, want) {
     check('standalone page queue list has the tracks class', page.includes('id="add-queue-list" class="tracks"'), true);
     check('standalone page has the history list', page.includes('id="add-history-list"'), true);
     check('standalone page has the clear-done button', page.includes('id="add-clear-done"'), true);
+    check('standalone page has the skipped-deleted container', page.includes('id="add-skipped-deleted"'), true);
   } else {
     console.log('SKIP standalone page checks — no built page at', standalonePath, '(run ui/build-standalone.py first)');
   }
