@@ -22,7 +22,7 @@ import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 BASE = os.path.dirname(os.path.abspath(__file__))
 QUEUE_FILE = os.path.join(BASE, "queue.json")
 LIBRARY_FILE = os.path.join(BASE, "library.json")

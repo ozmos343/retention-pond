@@ -1,5 +1,33 @@
 # changelog
 
+## 1.4.1 — 2026-12-12
+
+delegate hardening, from the 1.4.0 audit, before the rucka bulk
+drain. no protocol change.
+
+- wall re-claim exclusion: a delegate that just wall-failed a job
+  cannot re-claim that same job for 15m (`wall_excluded_*` on the
+  job, persisted in queue.json). suspect delegates (streak 1–4)
+  still get other work, so a lone suspect delegate no longer
+  tight-loops one requeued job after each 5–10s pacing cooldown
+  until its breaker trips (observed: one track hit 5x in 56s).
+  another delegate may claim the job immediately; a breaker trip
+  extends the exclusion to the pause end, and the half-open probe
+  after the pause may claim the job again; the exclusion always
+  expires, so a lone delegate is never starved.
+- external delegate wall persistence across master restart:
+  verified in code and now test-asserted (simulated restart:
+  streak + open_until survive, no youtube claim during cooldown,
+  probe after). the audit's observed streak reset was not a
+  persistence bug in this code path — wall state is saved to
+  delegates.json on every outcome and reloaded at startup.
+- state files (queue/library/history/ledger/delegates) are
+  written 0600 via the atomic save path, replacing any looser
+  existing mode.
+- README version line corrected (was stale at v1.3.1).
+- tests: delegates 16 → 21 (exclusion tight-loop / second
+  delegate / probe override, restart persistence, 0600 writes).
+
 ## 1.4.0 — 2026-12-11
 
 master/delegate (oz-approved Dec 11, 2026, after the 1.3.1 wall:

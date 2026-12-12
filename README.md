@@ -6,7 +6,7 @@ tags it properly, fetches lyrics and cover art, and drops a finished mp3
 in a folder. one file, no database, no accounts — one shared passcode
 per instance, operated by staff, not by end users.
 
-this is v1.3.1. it descends from tunes-add 1.1.2, the service that powers
+this is v1.4.1. it descends from tunes-add 1.1.2, the service that powers
 the `/add` page of the tunes player — it started as a verbatim copy
 of that live service, plus the packaging (requirements, systemd unit,
 caddy snippet) it never had, and has grown additively since (delete,
@@ -402,8 +402,16 @@ semantics, precisely:
   half-open probe, success resets — the 1.3.1 breaker, generalized.
   the master never offers a source a delegate is walled/cooldown
   on (except the probe); suspect delegates (streak 1–4) still get
-  work. master-observed outcomes win over heartbeat-reported state,
-  except a delegate reporting itself walled is honoured. pacing:
+  work, but a delegate that just wall-failed a job cannot re-claim
+  that same job for 15m (1.4.1 wall re-claim exclusion — otherwise
+  a lone suspect delegate tight-loops one requeued job after each
+  pacing cooldown until its breaker trips). another delegate may
+  claim the job immediately; if the failure trips the breaker the
+  exclusion extends to the pause end and the half-open probe may
+  claim the job again; the exclusion always expires, so a lone
+  delegate is never starved. master-observed outcomes win over
+  heartbeat-reported state, except a delegate reporting itself
+  walled is honoured. pacing:
   at most 2 concurrent jobs per delegate per source, 5s + jitter
   cooldown after each job before that delegate claims that source
   again — fresh ips drain bulk catalogs over hours, not minutes,
@@ -430,7 +438,7 @@ a library entry: `id` (`yt:<video-id>` / `sc:<track-id>` /
 `GET /api/status` answers:
 
 ```json
-{"version": "1.4.0", "max_workers": 3,
+{"version": "1.4.1", "max_workers": 3,
  "disk": {"total_bytes": 0, "free_bytes": 0, "used_bytes": 0, "music_audio_bytes": 0},
  "queue": {"queued": 0, "downloading": 0, "done": 0, "failed": 0},
  "youtube_wall": {"open": false, "cooldown_until": null, "wall_streak": 0},
