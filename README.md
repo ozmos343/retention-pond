@@ -176,6 +176,19 @@ itself, despite having strong main-character energy in this readme:
   or simply waiting it out — do not bulk-resubmit against it. arguing
   with a wall by throwing the same playlist at it louder is not a lever,
   it is a hobby.
+- **po-token provider (ec2, Dec 12, 2026).** bgutil-ytdlp-pot-provider
+  2.0.2 server + plugin (same version, pinned): server cloned at
+  `/home/ubuntu/bgutil-pot-provider`, systemd `bgutil-pot.service`
+  bound `127.0.0.1:4416` only (unauthenticated — never expose it),
+  plugin pip-installed into the service venv, auto-discovered by
+  yt-dlp at the default base_url, no extractor args needed. verdict
+  on this egress: tokens mint (gvs + subs lines in `-v` output) and
+  the wall does not care — player-API 403 + storyboard-only across
+  web/mweb/tv/web_safari, one-shot probe job wall-requeued. provider
+  left running (localhost, harmless; it may help other clients or a
+  future wall shape), master stays out of youtube rotation via
+  `POND_ZERO_SOURCES` until a probe says otherwise. update provider
+  and plugin together; mismatched versions are the classic breakage.
 - **restart the service after config changes** (`.env`, `cookies.txt`).
 - **the passcode is shared.** anyone holding it can make the box
   download arbitrary urls and write files. keep it with staff only.
