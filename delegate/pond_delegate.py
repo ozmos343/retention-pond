@@ -540,6 +540,7 @@ class HoldStore:
         self.state_path = os.path.join(workdir, "hold-state.json")
         self._lock = threading.Lock()
         self._entries = []
+        self._shipping = set()   # job_ids with delivery in flight
         os.makedirs(self.hold_dir, exist_ok=True)
         self._load()
 
@@ -622,6 +623,22 @@ class HoldStore:
         now = time.time() if now is None else now
         return [e for e in self.entries()
                 if now - float(e.get("held_since") or now) > after]
+
+    def try_begin_delivery(self, job_id):
+        """claim exclusive delivery of one entry. the worker thread
+        that finished a job and the claim loop's hold flush can both
+        reach the same held entry; without this they ship it twice
+        concurrently (complete is idempotent master-side, but the
+        loser's cover read races the winner's file cleanup)."""
+        with self._lock:
+            if job_id in self._shipping:
+                return False
+            self._shipping.add(job_id)
+            return True
+
+    def end_delivery(self, job_id):
+        with self._lock:
+            self._shipping.discard(job_id)
 
     def artifact_abspath(self, entry):
         """absolute path of an artifact entry's mp3 (stored relative
@@ -1164,7 +1181,7 @@ def _cover_payload(store, entry):
             "bytes_base64": base64.b64encode(raw).decode("ascii")}
 
 
-def report_fail(client, store, entry, max_attempts=4, sleep=time.sleep):
+def _report_fail(client, store, entry, max_attempts=4, sleep=time.sleep):
     """deliver a fail report; returns acked|held|stranded|dropped.
 
     network/5xx failures keep the entry held for the next flush.
@@ -1211,8 +1228,8 @@ def report_fail(client, store, entry, max_attempts=4, sleep=time.sleep):
     return "held"
 
 
-def deliver_artifact(client, store, entry, max_attempts=4,
-                     sleep=time.sleep):
+def _deliver_artifact(client, store, entry, max_attempts=4,
+                      sleep=time.sleep):
     """upload + complete one held artifact, retrying whole PUTs.
 
     returns done|already_done|held|stranded|failed. network and
@@ -1266,7 +1283,7 @@ def deliver_artifact(client, store, entry, max_attempts=4,
                     "cover": entry.get("cover"),
                 }
                 store.add(fail_entry)
-                outcome = report_fail(client, store, fail_entry,
+                outcome = _report_fail(client, store, fail_entry,
                                       max_attempts=max_attempts,
                                       sleep=sleep)
                 return "failed" if outcome == "acked" else outcome
@@ -1291,6 +1308,29 @@ def deliver_artifact(client, store, entry, max_attempts=4,
         if attempt + 1 < max_attempts:
             sleep(min(30.0, 2.0 * (2 ** attempt)))
     return "held"
+
+
+def report_fail(client, store, entry, max_attempts=4, sleep=time.sleep):
+    """exclusive-delivery wrapper around _report_fail."""
+    if not store.try_begin_delivery(entry.get("job_id")):
+        return "held"
+    try:
+        return _report_fail(client, store, entry,
+                            max_attempts=max_attempts, sleep=sleep)
+    finally:
+        store.end_delivery(entry.get("job_id"))
+
+
+def deliver_artifact(client, store, entry, max_attempts=4,
+                     sleep=time.sleep):
+    """exclusive-delivery wrapper around _deliver_artifact."""
+    if not store.try_begin_delivery(entry.get("job_id")):
+        return "held"
+    try:
+        return _deliver_artifact(client, store, entry,
+                                 max_attempts=max_attempts, sleep=sleep)
+    finally:
+        store.end_delivery(entry.get("job_id"))
 
 
 def flush_holds(client, store, sleep=time.sleep):
