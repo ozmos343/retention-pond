@@ -94,7 +94,7 @@ class ValidateBatchTest(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual(source, "youtube")
         self.assertEqual(entries[0], {
-            "id": "a1", "title": "", "album": "",
+            "id": "a1", "title": "", "album": "", "artist": "",
             "url": "https://www.youtube.com/watch?v=a1"})
         self.assertEqual(entries[1]["url"], "https://x/b")
         self.assertEqual(entries[1]["album"], "Alb")
@@ -271,7 +271,7 @@ class BatchValidationHttpTest(_HttpBase):
 
     def test_a_status_reports_1_3_0(self):
         _, out = self._get("/api/status", auth=False)
-        self.assertEqual(out.get("version"), "1.4.1")
+        self.assertEqual(out.get("version"), "1.5.0")
 
     def test_b_unauthenticated_batch_is_401(self):
         status, _ = self._post(
