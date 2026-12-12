@@ -408,7 +408,12 @@ semantics, precisely:
   cooldown after each job before that delegate claims that source
   again — fresh ips drain bulk catalogs over hours, not minutes,
   on purpose. delegate-zero gets no claim priority; caps bound
-  everyone. external delegates' wall state persists in
+  everyone. operator lever: `POND_ZERO_SOURCES=soundcloud,suno` in
+  `.env` takes the master's own workers out of rotation for a
+  source entirely (e.g. while its egress is known-walled — a
+  restart resets the in-memory breaker, so without this the master
+  re-probes a known wall with real jobs after every deploy).
+  external delegates' wall state persists in
   `delegates.json`; delegate-zero's youtube breaker stays in-memory
   as in 1.3.1 (a restart resets it; `youtube_wall` in status is
   that same fact).
