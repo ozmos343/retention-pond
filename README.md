@@ -1,26 +1,35 @@
 # tunes-add
 
-a small music download/tag service: paste a youtube, soundcloud, or suno
+the retention pond: a small music download/tag service with a
+deliberately unglamorous job and, unfortunately for everyone involved,
+opinions about metadata. paste a youtube, soundcloud, or suno
 link (or search youtube and soundcloud), and it downloads the audio,
 tags it properly, fetches lyrics and cover art, and drops a finished mp3
 in a folder. one file, no database, no accounts — one shared passcode
-per instance, operated by staff, not by end users.
+per instance, operated by staff, not by end users. a pond, technically.
+things go in, tagged mp3s come out, and occasionally youtube stands on
+the bank throwing 403s at the water.
 
 this is v1.5.2. it descends from tunes-add 1.1.2, the service that powers
 the `/add` page of the tunes player — it started as a verbatim copy
 of that live service, plus the packaging (requirements, systemd unit,
 caddy snippet) it never had, and has grown additively since (delete,
 cancel, download history, the download ledger, and batch enqueue
-below).
+below). evolution, if evolution were mostly remembering what you deleted
+so a playlist cannot resurrect it out of spite.
 
 ## what the operator does
+
+the human part, mercifully short. the machine does the fetching,
+tagging, and brooding over fingerprints; the operator points at songs.
 
 1. open the client, log in once with the passcode. it stays logged in on
    that device for 30 days.
 2. type an artist/song, or paste a youtube / soundcloud / suno link.
    tap queue. repeat — you can select several search results and queue
    them all at once.
-3. watch the queue. failed jobs show an error and a retry button.
+3. watch the queue. failed jobs show an error and a retry button,
+   because failure without a button is just news.
 4. when the downloads are done, the files are in the media folder as
    tagged mp3s with cover art: `artist - title [id].mp3`. copy them
    onto the mp3 players (usb / drag-and-drop).
@@ -33,14 +42,19 @@ downloading it again. bringing a deleted track back is a deliberate
 click on that track, never a side effect of a playlist.
 
 that is the whole job. the rest of this readme is what keeps the tool
-alive underneath you.
+alive underneath you — the plumbing, the tombstones, and the several
+ways the internet can decide today is not a downloading day.
 
 ## what the host needs
 
+a pond needs a bank to sit in. specifically:
+
 - a machine that is on when downloading: a cheap vps, an old laptop, a
-  mini-pc in the office. not a phone.
+  mini-pc in the office. not a phone. the phone has suffered enough and
+  cannot export the cookies anyway (see below).
 - disk: mp3s at 192k run ~4–8 mb per track, so ~5 gb per 1,000 tracks,
   plus headroom. the client shows free disk on the page — watch it.
+  a full pond is just a very confident error message.
 - python 3.12, ffmpeg, node (v22), and fpcalc (for acoustid
   fingerprinting). the service itself is stdlib-only python plus the
   packages in `requirements.txt`.
@@ -56,7 +70,8 @@ alive underneath you.
 ## install (bare metal — the documented path for v1.0.0)
 
 a docker image is planned; v1.0.0 ships the bare-metal path, which is
-the one proven on the live box.
+the one proven on the live box. bare metal: no container, no orchestration,
+just a machine and the consequences of our choices.
 
 ```sh
 git clone https://github.com/ozmos343/retention-pond.git
@@ -65,7 +80,8 @@ python3.12 -m venv venv
 venv/bin/pip install -r requirements.txt
 ```
 
-then the secrets — never edit them by hand:
+then the secrets — never edit them by hand, the script has the one job
+and it is proud of it:
 
 ```sh
 python3 setup-secrets.py
@@ -75,7 +91,8 @@ python3 setup-secrets.py
 then your youtube cookies, exported from desktop chrome as
 netscape-format `cookies.txt`, placed next to `app.py` with tight
 permissions (`chmod 600 cookies.txt`). the `.env` file wants the same
-(`chmod 600 .env`).
+(`chmod 600 .env`). cookies: the least dignified credential format ever
+to become load-bearing infrastructure.
 
 then run it:
 
@@ -101,7 +118,7 @@ caddy in front of it (edit the domains/paths in
 the audio dir defaults to `/home/ubuntu/music-audio` with `youtube/`,
 `soundcloud/`, and `suno-added/` underneath. the la.playa-isms that
 used to be hardcoded in `app.py` are env vars now (all optional —
-the defaults reproduce oz's instance exactly):
+the defaults reproduce oz's instance exactly, la.playa-isms and all):
 
 - `CORS_ORIGINS` — comma-separated origins allowed to call the api.
   an entry supports a `*` glob for one dns-label segment
@@ -111,7 +128,8 @@ the defaults reproduce oz's instance exactly):
   `https://player-phi-ochre.vercel.app`, `https://player-*.vercel.app`.
   **your client's origin must be in this list or the browser will
   refuse the calls** — that is the most common "it doesn't work"
-  after a fresh install.
+  after a fresh install. it is not broken, it is just refusing to talk
+  to strangers, which is more than can be said for most software.
 - `AUDIO_ROOT` — where finished mp3s land (default
   `/home/ubuntu/music-audio`).
 - `AUDIO_HOST` — the public base url those mp3s are served from
@@ -123,18 +141,21 @@ the defaults reproduce oz's instance exactly):
   the active queue.
 - `PORT` — the port the service listens on (default `8471`). it binds
   `127.0.0.1` only — put caddy (or any reverse proxy) in front of it
-  for anything public; never expose the port directly.
+  for anything public; never expose the port directly. localhost is
+  the pond's fence; caddy is the gate with a name on it.
 
 ## the operator's checklist (the honest part)
 
 none of this is hard, but it is *someone's* job — the tool does not run
-itself:
+itself, despite having strong main-character energy in this readme:
 
-- **the host has to be on.** no host, no downloads.
+- **the host has to be on.** no host, no downloads. profound, and yet
+  somehow the first thing to check every single time.
 - **the disk has to have room.** check the disk meter on the client page.
 - **the youtube cookies expire every few months** and must be
   re-exported from a desktop chrome. when youtube downloads start
-  failing, stale cookies are the first thing to check.
+  failing, stale cookies are the first thing to check. they always
+  expire at the least convenient moment; that is their one talent.
 - **`yt-dlp` needs updating when youtube changes** — a
   `venv/bin/pip install -U yt-dlp yt-dlp-ejs` + restart, or a fresh
   image pull once docker ships. youtube breaks old versions
@@ -152,16 +173,21 @@ itself:
   probe job through. queued jobs stay queued; other sources keep
   flowing. if the wall persists, the remaining levers are operator
   calls: fresh cookies, a po-token provider, a different egress ip,
-  or simply waiting it out — do not bulk-resubmit against it.
+  or simply waiting it out — do not bulk-resubmit against it. arguing
+  with a wall by throwing the same playlist at it louder is not a lever,
+  it is a hobby.
 - **restart the service after config changes** (`.env`, `cookies.txt`).
 - **the passcode is shared.** anyone holding it can make the box
   download arbitrary urls and write files. keep it with staff only.
+  shared passcode, shared consequences.
 
 ## the api contract (frozen — v1.0.0)
 
 the api below is the promise. it does not change in this extraction,
 and anything new later is additive: new endpoints or new fields, never
-a breaking change to an existing one.
+a breaking change to an existing one. frozen does not mean small,
+apparently. it means the pond may grow new ripples but may not move
+the bank out from under a client.
 
 | method + path | auth | what it does |
 |---|---|---|
@@ -184,9 +210,12 @@ a breaking change to an existing one.
 job lifecycle: `queued → downloading → tagging → done | failed`.
 3 workers (delegate-zero, below), 5s cooldown per worker after
 each job; wall failures requeue without consuming attempts,
-ordinary failures requeue until attempt 3 (1.4.0).
+ordinary failures requeue until attempt 3 (1.4.0). three workers, five
+seconds of staring into the middle distance between jobs. pacing is a
+feature; stampedes are how you get walled.
 
-a cancelled job leaves the queue entirely: a queued or failed job is
+a cancelled job leaves the queue entirely — no ghost, no partial file,
+no encore: a queued or failed job is
 removed by the cancel call itself; a downloading or tagging job is
 flagged `cancelled` and the worker drops it at the next phase check
 (start, post-download, pre-tagging, pre-library-write), deleting any
@@ -196,7 +225,8 @@ can be deleted, which is also what keeps the seed tracks out of
 reach — they are never in the library.
 
 **download history.** done jobs do not sit in the active queue
-forever: on every `GET /api/queue` read, done jobs whose
+forever, taking up a chair and telling war stories. on every
+`GET /api/queue` read, done jobs whose
 `finished_at` is older than 1 hour move into `history.json` (newest
 first, capped at the last 100 entries — the oldest entry is evicted
 when the cap is hit). only status `done` moves; failed jobs stay in
@@ -209,7 +239,8 @@ carry `finished_at`); the library entry is what makes a history row
 playable — a track deleted from the library afterwards has no play
 control in the history list.
 
-**the download ledger (1.2.0).** `ledger.json`, next to
+**the download ledger (1.2.0).** the pond remembers, on purpose.
+`ledger.json`, next to
 `library.json` / `history.json`, records every track the service has
 ever successfully downloaded — one entry per track:
 `{id, source, origin_id, title, artist, origin_url, downloaded_at,
@@ -226,8 +257,8 @@ back to present only when that redownload **completes** — a failed or
 cancelled attempt leaves it standing. failed downloads are never
 ledgered as handled: they stay retryable exactly as before.
 
-on first startup with no `ledger.json`, the ledger is backfilled
-from the library + history. the inference, stated plainly: a track
+on first startup with no `ledger.json`, the ledger is backfilled from
+the library + history — archaeology, but for mp3s. the inference, stated plainly: a track
 in the library is present (`downloaded_at` = its `added_at`); a done
 job (in history, or still in the queue awaiting the sweep) whose
 track is **not** in the library was downloaded and is no longer
@@ -243,7 +274,8 @@ completed download rewrites the entry. delete stays library-only: a
 track that exists only in the ledger/history (already deleted) gets
 the same 404 as a seed track.
 
-**playlist paging (1.2.0).** the 200-track cap on a playlist/set/
+**playlist paging (1.2.0).** playlists are long and caps are rude, so
+the 200-track cap on a playlist/set/
 album expansion is a per-submission batch of **newly queued** tracks,
 not a slice of the playlist. every expanded entry is classified
 first — already present (library or suno seed), already queued,
@@ -261,12 +293,14 @@ their meaning, and truncated tracks are not counted in `skipped`):
   exactly what an explicit redownload submission sends back. the ui
   flags these with a click-to-redownload affordance.
 
-classification covers the whole expansion, not just the first batch,
+classification covers the whole expansion, not just the first batch —
+the whole playlist gets read its rights, even the part past the cap:
 so `skipped_present` / `skipped_deleted` describe the entire playlist
 even when the cap fills early. duplicates within one submission
 classify once; extra copies count in `skipped`.
 
-**which submissions filter, which bypass.** every enqueue path
+**which submissions filter, which bypass.** intent matters here, which
+is more than most apis can say. every enqueue path
 filters tombstoned tracks by default. the one bypass is
 `explicit: true` on a **single-track** submission — "this one track,
 deliberately": the ui sends it for a single search-result queue
@@ -283,7 +317,8 @@ and the pre-existing `status: "already"` otherwise. `POST /api/retry`
 is untouched: retrying a failed job is a deliberate per-job action,
 and failed downloads are not in the ledger.
 
-**batch enqueue (1.3.0).** a caller that already knows the tracks
+**batch enqueue (1.3.0).** for callers who did their homework. a caller
+that already knows the tracks
 — id, title, url per entry, e.g. an artist catalog enumerated
 client-side — submits them directly instead of a `playlist_url`:
 
@@ -296,7 +331,8 @@ POST /api/enqueue
        "skipped_present": 0, "skipped_deleted": []}
 ```
 
-there is **no lookup at enqueue time** for this shape — no
+there is **no lookup at enqueue time** for this shape — no asking the
+internet questions whose answers are already in the request, no
 yt-dlp `--flat-playlist`, no suno api call. that is the point:
 submitting known tracks as individual `playlist_url`s cost ~20s of
 lookup each to relearn id/title the caller already had, and after
@@ -311,7 +347,8 @@ it. failed jobs are neither active nor ledgered, so a failed track
 in the batch re-queues on resubmit. the response is the counts
 shape only — no `status` field, same as a playlist.
 
-the contract, precisely: `source` is required and must be
+the contract, precisely (precision is the whole point of this section,
+the jokes are just here to keep it company): `source` is required and must be
 `youtube`, `soundcloud`, or `suno` (one source per batch; unlike
 the single-track path there is no url to infer it from and no
 silent youtube default). `entries` is a non-empty list, at most
@@ -330,7 +367,8 @@ explicit single-track submission. combining `entries` with
 batch answers `400 {"error": …}` and queues nothing. auth is the
 same as every enqueue path (passcode session or machine bearer).
 
-**tagging correction (1.5.0).** artist/title used to come from a
+**tagging correction (1.5.0).** in which the pond learns that
+`song - artist` exists. artist/title used to come from a
 heuristic title split that assumed `artist - title` — wrong on
 `song - artist` titles, which swapped every track of one catalog,
 and the uploader fallback filed hundreds of tracks under channel
@@ -387,6 +425,7 @@ precedence, per field:
 
 below threshold the best existing tags stay and the entry is
 flagged `tag_review` with a reason — never silently mistagged.
+uncertainty gets a label, not a fake moustache and a confident stride.
 every entry carries the audit trail: `tag_source`,
 `tag_confidence`, `tag_review`, `mb_recording_id`, `acoustid_id`,
 `supplied_artist`, `manual_fields`, `year`, `track_number`.
@@ -396,12 +435,13 @@ negative 7 days) keyed by normalized artist/title/duration and by
 fingerprint hash. timeouts are bounded (mb 8s, acoustid 10s,
 fpcalc 30s) and correction failure never fails a download — at
 drain pace (~40s/track) inline correction does not stall anything.
-honest limit: musicbrainz/acoustid coverage is thin for
+honest limit, stated before anyone files it as a bug: musicbrainz/acoustid coverage is thin for
 parody/nerdcore; no match is expected there and falls through to
 supplied/heuristic, which is why supplied artist exists. cover art
 archive fetch is not in 1.5.0 (thumbnail covers as before).
 
-**manual tag editor (1.5.0).** `POST /api/tags`, auth identical to
+**manual tag editor (1.5.0).** when the human knows better, which is
+often and occasionally even true. `POST /api/tags`, auth identical to
 delete (session cookie or machine bearer), downloaded tracks only
 (seed/unknown 404). single: `{id, artist?, title?, album?, year?,
 track_number?, lyrics?}` → `200 {ok: true, entry}`. bulk:
@@ -417,7 +457,8 @@ non-empty; `year` int or `yyyy` string normalized to int,
 bools rejected. edits record `tag_source: "manual"`, `edited_at`,
 and per-field `manual_fields`. cover replace is not in v1.
 
-**manual retag (1.5.0).** `POST /api/retag` with `{ids: [...]}`
+**manual retag (1.5.0).** the big red button, except it is neither red
+nor automatic. `POST /api/retag` with `{ids: [...]}`
 (one track or a selection, cap 5000) or `{all: true}` (library
 snapshot at trigger). `force: true` overwrites manual/supplied
 locks too (default false — locks hold). `dry_run: true` computes
@@ -439,7 +480,8 @@ second manual trigger. in-flight drain tracks land with the new
 correction already applied; a backfill apply catches any that
 landed before it.
 
-**delegates (1.4.0).** the pond can hand download jobs to delegate
+**delegates (1.4.0).** one pond, several buckets. the pond can hand
+download jobs to delegate
 processes on other machines — other egresses — while queue, library
 and ledger stay authoritative here. why: youtube walled this box's
 ip at the player api on dec 11, 2026 (403 on the innertube player
@@ -475,9 +517,11 @@ library, status, or anything else gets 401, test-asserted):
 | `POST /api/delegate/jobs/{job_id}/complete` `{lease_id, sha256, metadata, cover}` | atomic registration (below); cover is `{sha256, bytes_base64}` jpeg or null |
 | `POST /api/delegate/jobs/{job_id}/fail` `{lease_id, error, wall_signature}` | report failure; returns `{disposition: "requeued"\|"failed"}` |
 
-semantics, precisely:
+semantics, precisely — this is the part where distributed systems
+usually start lying, so it is written down:
 
-- **leases.** claiming moves a job to `downloading` and stamps
+- **leases.** a claim is a lease, not a marriage. claiming moves a job
+  to `downloading` and stamps
   `{delegate_id, lease_id, lease_expires_at}`. renew at half-life;
   expiry returns the job to `queued` with attempt count unchanged
   (the job didn't fail, the delegate vanished). a delegate silent
@@ -492,7 +536,8 @@ semantics, precisely:
   pins the sha that counts. no resumable chunking in v1 — retry the
   whole PUT. the library filename is derived master-side from
   validated metadata, never from delegate-supplied paths.
-- **complete is atomic and idempotent.** under the state lock:
+- **complete is atomic and idempotent.** finishing twice is the same as
+  finishing once, as it should be. under the state lock:
   staged file moves into the audio dir, library entry appends,
   ledger flips/creates present, job goes `done`. a retry acks
   `done` again; a second delegate completing the same job gets
@@ -537,12 +582,13 @@ semantics, precisely:
   `delegates.json`; delegate-zero's youtube breaker stays in-memory
   as in 1.3.1 (a restart resets it; `youtube_wall` in status is
   that same fact).
-- **status.** `GET /api/status` gains `delegates: [{delegate_id,
+- **status.** the roll call. `GET /api/status` gains `delegates: [{delegate_id,
   name, online, sources, active_leases, is_zero, revoked, wall}]`
   (additive). the /add ui renders one phone-first line per delegate
   under the disk meter.
 
-a library entry: `id` (`yt:<video-id>` / `sc:<track-id>` /
+a library entry — the pond's permanent record of a track: `id`
+(`yt:<video-id>` / `sc:<track-id>` /
 `suno:<clip-id>`), `title`, `artist`, `album`, `duration` (seconds),
 `audio_url`, `cover_url` (or null), `added_at`, `origin_url`, `source`,
 `lyrics` (plain text or `""`), `synced_lyrics` (lrc text or `""`).
@@ -561,12 +607,14 @@ a library entry: `id` (`yt:<video-id>` / `sc:<track-id>` /
                                      "cooldown_until": null}}}]}}
 ```
 
-**one wrinkle, documented so a new client author doesn't trip on it:**
+**one wrinkle, documented so a new client author doesn't trip on it**
+(the wrinkle stays; the tripping is optional):
 the service answers search errors as `{error: ...}` in the body, and
 the client has to inspect the body — the status code alone won't tell
 you. that is the current behaviour and it stays; check the body.
 
-**url handling:** the pasted url's host is the authority on source — a
+**url handling:** the pasted url's host is the authority on source,
+not the dropdown, not the vibes — a
 suno/soundcloud/youtube url is never processed as whatever the ui
 dropdown happened to hold. supported inputs: bare suno clip id,
 `suno.com/song/<id>`, `suno.com/playlist/<id>`, `suno.com/album/<id>`,
@@ -574,7 +622,8 @@ youtube video/playlist, soundcloud track/set.
 
 ## running a second instance
 
-a second instance is "build the /add page (or the player) with
+a second instance is not a settings toggle, it is a second pond:
+"build the /add page (or the player) with
 `add_service_url=https://their-service`". the service url is baked in
 at build time from that variable — one build, one service. the new
 instance needs its own passcode (see `setup-secrets.py`), its own
@@ -584,7 +633,8 @@ deferred until someone actually needs it.
 
 ## privacy — say it plainly
 
-`/api/library.json` is public by design, and the mp3s are served by
+no euphemisms in this section. `/api/library.json` is public by
+design, and the mp3s are served by
 caddy's file server with no auth. anyone who knows the service's url
 can list the library and fetch any track. on a lan that audience is
 the office, not the internet — but the choice still stands: if the
@@ -592,13 +642,17 @@ downloads must be private, serve the audio through the service behind
 the session cookie (or caddy basic auth) instead of the open file
 server. that is a real change, not a default.
 
-the passcode keeps strangers from queueing downloads on your box. it
+the passcode keeps strangers from queueing downloads on your box. that
+is its whole career. it
 does not give per-user accounts, it does not hide the library, and
 anyone holding it can make the box download arbitrary urls. that is
 the right weight for a single-operator tool run by a program's staff —
 it is not a multi-user service.
 
 ## what v1.0.0 does not have (yet)
+
+the honest absences, before anyone goes looking for a button that
+does not exist:
 
 - **bulk export.** today the only way to get files off the box is one
   mp3 at a time through the file server. staff filling a dozen mp3
@@ -607,11 +661,12 @@ it is not a multi-user service.
   the cookies are still valid, instead of guessing. coming next.
 - **spotify.** a metadata-match download (spotify metadata, audio from
   youtube) — later, and only the metadata-match route. there is no way
-  to download spotify's files.
+  to download spotify's files, and this readme will not be pretending
+  otherwise for dramatic effect.
 
 ## moving the service
 
-the state to carry is six files: `queue.json` + `library.json` +
+moving house, pond edition. the state to carry is six files: `queue.json` + `library.json` +
 `history.json` + `ledger.json` + `cookies.txt` + `.env`. copy those
 and no job, download, or deletion is lost — leave `ledger.json`
 behind and deliberately deleted tracks will redownload on the next
@@ -623,13 +678,16 @@ still see evidence of). the mp3s themselves move with the audio dir
 
 - the suno no-credit route depends on suno not closing its rights
   endpoint or changing the encryption. it works today; it is not a
-  contract with suno.
+  contract with suno. it is a door that happens to be unlocked, not a
+  door with our name on it.
 - youtube downloads depend on the operator's cookies and on `yt-dlp`
   being current. youtube changes break old versions.
 - soundcloud, lrclib, and musicbrainz are third-party services with
   their own rate limits and outages; the service handles 429s and
   retries, but a bad day upstream looks like "the tool is broken" to
   a non-technical operator.
-- none of this is a reason not to use it. it is a reason to keep the
+- none of this is a reason not to use it. fragility documented is
+  fragility you can plan around; fragility discovered at 2am is just
+  theatre. it is a reason to keep the
   service small enough that one person can understand it: one file,
   stdlib http, json state.
