@@ -139,6 +139,16 @@ class DelegateContractTest(unittest.TestCase):
                 for entry in (d.get("wall") or {}).values():
                     entry["next_claim_at"] = 0.0
 
+    def wall_fail(self, token, lease):
+        status, data = self.req(
+            "POST", "/api/delegate/jobs/%s/fail" % lease["job_id"],
+            token=token, body={"lease_id": lease["lease_id"],
+                               "error": WALL_ERROR,
+                               "wall_signature": True})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["disposition"], "requeued")
+        return data
+
     def upload(self, token, lease, sha=None, raw=None):
         return self.req(
             "PUT", "/api/delegate/jobs/%s/artifact" % lease["job_id"],
@@ -465,6 +475,85 @@ class DelegateContractTest(unittest.TestCase):
                          "walled")
         self.assertIsNotNone(
             wall["cloudzy"]["wall"]["youtube"]["cooldown_until"])
+
+    def test_wall_exclusion_lone_suspect_cannot_tight_loop(self):
+        # 1.4.1: the delegate that just wall-failed a job cannot
+        # re-claim that same job after the pacing cooldown -- the
+        # cloudzy 5x-in-56s loop. other jobs still flow to it, and
+        # the exclusion expires (a lone delegate is not starved).
+        delegate_id, token = self.make_delegate()
+        self.add_job("vid1")
+        lease = self.claim(token, max_jobs=1)[0]
+        self.wall_fail(token, lease)
+        with app.state_lock:
+            job = app.queue[0]
+            self.assertEqual(job["wall_excluded_delegate_id"],
+                             delegate_id)
+            self.assertGreater(job["wall_excluded_until"],
+                               time.time())
+        self.clear_pacing()
+        self.assertEqual(self.claim(token, max_jobs=1), [])
+        self.clear_pacing()
+        self.assertEqual(self.claim(token, max_jobs=1), [])
+        # suspect delegate still gets OTHER work, skipping vid1
+        self.add_job("vid2")
+        leases = self.claim(token, max_jobs=1)
+        self.assertEqual([l["origin_id"] for l in leases], ["vid2"])
+        # exclusion expiry: the lone delegate may take vid1 again
+        with app.state_lock:
+            for j in app.queue:
+                if j["origin_id"] == "vid1":
+                    j["wall_excluded_until"] = time.time() - 1
+        self.clear_pacing()
+        leases = self.claim(token, max_jobs=1)
+        self.assertEqual([l["origin_id"] for l in leases], ["vid1"])
+        with app.state_lock:
+            job = [j for j in app.queue
+                   if j["origin_id"] == "vid1"][0]
+            self.assertNotIn("wall_excluded_delegate_id", job)
+
+    def test_wall_exclusion_second_delegate_claims_immediately(self):
+        _, token_a = self.make_delegate("a")
+        _, token_b = self.make_delegate("b")
+        self.add_job("vid1")
+        lease = self.claim(token_a, max_jobs=1)[0]
+        self.wall_fail(token_a, lease)
+        # no pacing games for b: the job is claimable right now
+        leases = self.claim(token_b, max_jobs=1)
+        self.assertEqual([l["origin_id"] for l in leases], ["vid1"])
+        with app.state_lock:
+            self.assertNotIn("wall_excluded_delegate_id",
+                             app.queue[0])
+
+    def test_wall_exclusion_half_open_probe_overrides(self):
+        # exclusion extends to the breaker pause when the failure
+        # trips it; during the pause no claim, after it the probe
+        # may claim the very job it is excluded from, exactly once.
+        delegate_id, token = self.make_delegate()
+        self.add_job("vid1")
+        lease = self.claim(token, max_jobs=1)[0]
+        self.wall_fail(token, lease)
+        now = time.time()
+        with app.state_lock:
+            record = app._delegate_by_id_locked(delegate_id)
+            entry = record["wall"]["youtube"]
+            entry["streak"] = app.YT_WALL_THRESHOLD
+            entry["open_until"] = now + 1800
+            entry["next_claim_at"] = 0.0
+            # exclusion running past the pause end
+            app.queue[0]["wall_excluded_until"] = now + 3600
+        self.assertEqual(
+            app.claim_jobs(delegate_id, 1, now=now), [])
+        leases = app.claim_jobs(delegate_id, 1, now=now + 1801)
+        self.assertEqual([l["origin_id"] for l in leases], ["vid1"])
+        with app.state_lock:
+            entry = app._delegate_by_id_locked(
+                delegate_id)["wall"]["youtube"]
+            self.assertTrue(entry["probing"])
+        # probe in flight: no second youtube claim
+        self.add_job("vid2")
+        self.assertEqual(
+            app.claim_jobs(delegate_id, 1, now=now + 1802), [])
 
     def test_ordinary_fail_attempt_cap(self):
         _, token = self.make_delegate()

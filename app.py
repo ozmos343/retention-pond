@@ -1155,6 +1155,21 @@ MIN_DELEGATE_VERSION = "1.0.0"
 DELEGATE_SOURCE_CONCURRENCY = 2
 DELEGATE_COOLDOWN_SECS = 5.0
 DELEGATE_COOLDOWN_JITTER_SECS = 5.0
+# wall re-claim exclusion (1.4.1): a delegate that just wall-failed
+# a job may not re-claim THAT job for this long. suspect delegates
+# (streak 1-4) still get other work, so without this a lone suspect
+# delegate re-claimed the same requeued job after each 5-10s pacing
+# cooldown until its breaker tripped -- one track hit 5x in 56s,
+# hammering a walled egress, the reputation burn delegates exist to
+# prevent. the exclusion is per job, not per source: another
+# delegate may claim the job immediately, and the excluded delegate
+# moves on to other jobs (one wall hit per job per egress; the
+# breaker still trips across distinct jobs). if the wall failure
+# trips the breaker, the exclusion extends to the breaker's
+# open_until, and the half-open probe after that pause may claim
+# the job again (probe overrides a still-running exclusion). a lone
+# delegate is never starved forever: the exclusion always expires.
+WALL_EXCLUSION_SECS = 900.0
 # ordinary failures requeue until this many attempts, then failed
 # (retryable from the ui / resubmit, as always). wall failures never
 # consume attempts: the job is not poisoned, the egress is.
@@ -1347,6 +1362,41 @@ def _source_claimable_locked(delegate, source, now):
     return True
 
 
+def _probe_eligible_locked(delegate, source, now):
+    """True when this delegate's next claim of source would be the
+    breaker's half-open probe: streak at threshold, pause elapsed,
+    no probe already in flight. Pure check, marks nothing -- the
+    marking happens in _source_claimable_locked when the claim
+    actually happens. Caller holds state_lock."""
+    if delegate.get("delegate_id") == ZERO_DELEGATE_ID \
+            and source == "youtube":
+        return (_yt_breaker["streak"] >= YT_WALL_THRESHOLD
+                and _yt_breaker["open_until"] <= now
+                and not _yt_breaker["probing"])
+    entry = (delegate.get("wall") or {}).get(source)
+    if entry is None:
+        return False
+    return (entry.get("streak", 0) >= YT_WALL_THRESHOLD
+            and entry.get("open_until", 0) <= now
+            and entry.get("reported_cooldown_until", 0) <= now
+            and not entry.get("probing"))
+
+
+def _wall_excluded_locked(delegate, job, now):
+    """True when this delegate is wall-excluded from this job right
+    now (see WALL_EXCLUSION_SECS). The half-open probe overrides
+    the exclusion: after the breaker pause, the probe is exactly
+    the sanctioned re-test of that egress, same job or not.
+    Caller holds state_lock."""
+    if job.get("wall_excluded_delegate_id") != \
+            delegate.get("delegate_id"):
+        return False
+    if (job.get("wall_excluded_until") or 0) <= now:
+        return False
+    return not _probe_eligible_locked(delegate, job.get("source"),
+                                      now)
+
+
 def claim_jobs(delegate_id, max_jobs, now=None):
     """Claim up to max_jobs queued jobs for a delegate under 600s
     leases. The one claim path: external delegates and delegate-zero
@@ -1403,9 +1453,17 @@ def claim_jobs(delegate_id, max_jobs, now=None):
             if entry is not None and \
                     entry.get("next_claim_at", 0) > now:
                 continue            # pacing cooldown for this source
+            if _wall_excluded_locked(delegate, j, now):
+                # checked before _source_claimable_locked so a
+                # skipped excluded job never consumes the probe.
+                continue
             if not _source_claimable_locked(delegate, source, now):
                 continue
             lease_id = secrets.token_hex(16)
+            # claimed (by another delegate, by the probe, or after
+            # expiry): the exclusion has done its job.
+            j.pop("wall_excluded_delegate_id", None)
+            j.pop("wall_excluded_until", None)
             j["status"] = "downloading"
             j["delegate_id"] = delegate_id
             j["lease_id"] = lease_id
@@ -1480,6 +1538,32 @@ def record_delegate_outcome(delegate_id, source, success, wall=False,
             if success:
                 entry["last_success_at"] = _iso_from_epoch(now)
     save_delegates()
+
+
+def apply_wall_exclusion(job_id, delegate_id, now=None):
+    """Stamp a wall-requeued job with its re-claim exclusion (see
+    WALL_EXCLUSION_SECS). Call AFTER record_delegate_outcome so a
+    breaker trip on this failure extends the exclusion to the
+    breaker's open_until; the half-open probe then overrides it.
+    Persisted on the job in queue.json, so it survives restart."""
+    now = time.time() if now is None else now
+    with state_lock:
+        job = None
+        for j in queue:
+            if j["job_id"] == job_id:
+                job = j
+                break
+        if job is None or job.get("status") != "queued":
+            return
+        until = now + WALL_EXCLUSION_SECS
+        delegate = _delegate_by_id_locked(delegate_id)
+        if delegate is not None:
+            entry = (delegate.get("wall") or {}).get(
+                job.get("source")) or {}
+            until = max(until, entry.get("open_until", 0) or 0)
+        job["wall_excluded_delegate_id"] = delegate_id
+        job["wall_excluded_until"] = until
+    save_queue()
 
 
 def _staged_paths(job_id):
@@ -1860,6 +1944,9 @@ def process_job(job):
         record_delegate_outcome(job.get("delegate_id")
                                 or ZERO_DELEGATE_ID, source,
                                 success=False, wall=wall)
+        if wall:
+            apply_wall_exclusion(
+                job_id, job.get("delegate_id") or ZERO_DELEGATE_ID)
         # no ledger write on failure (1.2.0): a failed download is
         # not "handled" -- it stays retryable, and a tombstone an
         # explicit redownload was trying to lift stays deleted.
@@ -2899,6 +2986,8 @@ class Handler(BaseHTTPRequestHandler):
         save_queue()
         record_delegate_outcome(record["delegate_id"], job["source"],
                                 success=False, wall=wall)
+        if wall and disposition == "requeued":
+            apply_wall_exclusion(job_id, record["delegate_id"])
         self._touch_delegate(record)
         print("delegate: %s failed job %s (%s, wall=%s): %s" % (
             record.get("name"), job_id, disposition, wall,
