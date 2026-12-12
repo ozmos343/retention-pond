@@ -6,11 +6,12 @@ tags it properly, fetches lyrics and cover art, and drops a finished mp3
 in a folder. one file, no database, no accounts — one shared passcode
 per instance, operated by staff, not by end users.
 
-this is v1.2.0. it descends from tunes-add 1.1.2, the service that powers
+this is v1.3.0. it descends from tunes-add 1.1.2, the service that powers
 the `/add` page of the tunes player — it started as a verbatim copy
 of that live service, plus the packaging (requirements, systemd unit,
 caddy snippet) it never had, and has grown additively since (delete,
-cancel, download history, and now the download ledger below).
+cancel, download history, the download ledger, and batch enqueue
+below).
 
 ## what the operator does
 
@@ -157,7 +158,7 @@ a breaking change to an existing one.
 | `GET /api/queue` | passcode session | all jobs, newest first, with status + errors; reading it sweeps done jobs older than 1 hour into the download history (see below) |
 | `GET /api/history` | passcode session | download history: done jobs that left the active queue, newest first, capped at the last 100 |
 | `POST /api/clear-done` | passcode session | moves ALL done jobs from the active queue to history immediately, regardless of age; returns `{"ok": true, "moved": N}` |
-| `POST /api/enqueue` | passcode session | one job (`{source, id, title, url}`, plus optional `explicit: true` — see the ledger below) or a playlist/set/album expansion (`{playlist_url}`); dedup by origin id; returns `{queued, skipped, truncated, skipped_present, skipped_deleted}` for a playlist, or the same fields plus `status: "queued"\|"already"\|"deleted"` for a single track |
+| `POST /api/enqueue` | passcode session | one job (`{source, id, title, url}`, plus optional `explicit: true` — see the ledger below), a playlist/set/album expansion (`{playlist_url}`), or a batch of known entries (`{source, entries: [{id, title, url}]}` — see batch enqueue below); dedup by origin id; returns `{queued, skipped, truncated, skipped_present, skipped_deleted}` for a playlist or batch, or the same fields plus `status: "queued"\|"already"\|"deleted"` for a single track |
 | `POST /api/retry` | passcode session | re-queues a failed job by `job_id` (only failed jobs) |
 | `POST /api/delete` | passcode session | deletes a finished download by library `id` (`{id: "yt:…"}`); removes the entry from `library.json`, its mp3 + cover jpg from disk, and its download-history rows, and tombstones it in the ledger; returns `{ok, id, deleted, history_purged, queue_purged}`; 404 when the id is not in the library |
 | `POST /api/cancel` | passcode session | cancels a job by `job_id`; queued/failed jobs are removed at once, downloading/tagging jobs are flagged and the worker abandons them (job removed, partial file deleted); done jobs get 400 |
@@ -262,6 +263,53 @@ and the pre-existing `status: "already"` otherwise. `POST /api/retry`
 is untouched: retrying a failed job is a deliberate per-job action,
 and failed downloads are not in the ledger.
 
+**batch enqueue (1.3.0).** a caller that already knows the tracks
+— id, title, url per entry, e.g. an artist catalog enumerated
+client-side — submits them directly instead of a `playlist_url`:
+
+```json
+POST /api/enqueue
+{"source": "youtube",
+ "entries": [{"id": "dQw4w9WgXcQ", "title": "…",
+              "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}]}
+→ 200 {"queued": 1, "skipped": 0, "truncated": 0,
+       "skipped_present": 0, "skipped_deleted": []}
+```
+
+there is **no lookup at enqueue time** for this shape — no
+yt-dlp `--flat-playlist`, no suno api call. that is the point:
+submitting known tracks as individual `playlist_url`s cost ~20s of
+lookup each to relearn id/title the caller already had, and after
+~76 of them youtube rate-limited the box's lookups (502s) with
+hundreds of tracks still unqueued. per-track lookup still happens,
+in the download workers, where the 3-worker pool + cooldown pace
+it. classification is exactly the playlist path's: present /
+already-queued / ledger-deleted filter before the 200 batch cap,
+skipped tracks never consume batch slots, `truncated` counts the
+queueable remainder, and resubmitting the same batch pages through
+it. failed jobs are neither active nor ledgered, so a failed track
+in the batch re-queues on resubmit. the response is the counts
+shape only — no `status` field, same as a playlist.
+
+the contract, precisely: `source` is required and must be
+`youtube`, `soundcloud`, or `suno` (one source per batch; unlike
+the single-track path there is no url to infer it from and no
+silent youtube default). `entries` is a non-empty list, at most
+5000 entries (classification runs over the whole list). each entry
+needs a non-empty string `id`; `title`, `url`, and `album` are
+optional strings — `url` defaults per source from the id
+(`youtube.com/watch?v=<id>`, `suno.com/song/<id>`,
+`soundcloud.com/<id>`), `album` stamps the job's album like a
+playlist/album expansion does. extra keys on an entry are ignored.
+duplicates within the batch classify once; extra copies count in
+`skipped`. `explicit` is **ignored** for the entries shape: a batch
+is bulk by construction, even a one-entry batch, and never
+bypasses tombstones — bringing a deleted track back stays an
+explicit single-track submission. combining `entries` with
+`playlist_url` or `id` is ambiguous and rejected. any malformed
+batch answers `400 {"error": …}` and queues nothing. auth is the
+same as every enqueue path (passcode session or machine bearer).
+
 a library entry: `id` (`yt:<video-id>` / `sc:<track-id>` /
 `suno:<clip-id>`), `title`, `artist`, `album`, `duration` (seconds),
 `audio_url`, `cover_url` (or null), `added_at`, `origin_url`, `source`,
@@ -270,7 +318,7 @@ a library entry: `id` (`yt:<video-id>` / `sc:<track-id>` /
 `GET /api/status` answers:
 
 ```json
-{"version": "1.2.0", "max_workers": 3,
+{"version": "1.3.0", "max_workers": 3,
  "disk": {"total_bytes": 0, "free_bytes": 0, "used_bytes": 0, "music_audio_bytes": 0},
  "queue": {"queued": 0, "downloading": 0, "done": 0, "failed": 0}}
 ```

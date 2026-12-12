@@ -1,5 +1,53 @@
 # changelog
 
+## 1.3.0 — 2026-12-11
+
+batch enqueue of known entries (oz, Dec 11, 2026). submitting a
+398-track catalog as individual `playlist_url` calls ran a
+yt-dlp `--flat-playlist` lookup server-side per call (~20s each, to
+relearn id/title the caller already knew) until youtube
+rate-limited the box's lookups and the rest 502'd unqueued. a
+caller that already knows the entries now submits them directly
+and the service queues with no lookup at enqueue time. additive
+only — existing enqueue shapes and response fields unchanged.
+
+- `POST /api/enqueue` accepts `{source, entries: [{id, title,
+  url}]}`: a single-source batch of known entries, queued through
+  the same `_plan_enqueue` classification as playlist expansion —
+  present / already-queued / ledger-deleted filter before the 200
+  per-submission cap, skipped tracks never consume batch slots,
+  `truncated` counts the queueable remainder, resubmitting pages
+  through, failed jobs re-queue (failed downloads retry on
+  resubmit). response is the counts shape
+  `{queued, skipped, truncated, skipped_present, skipped_deleted}`,
+  no `status` field, matching playlist enqueue. jobs created are
+  identical in shape to playlist-expansion jobs.
+- no network/yt-dlp lookup at enqueue for the entries shape;
+  per-track lookup defers to the download workers (3 workers +
+  cooldown pace it).
+- validation: `source` required and must be youtube / soundcloud /
+  suno; `entries` a non-empty list, capped at 5000; each entry a
+  non-empty string `id`, with optional string `title` / `url` /
+  `album` (`url` defaults per source from the id; `album` is an
+  additive optional that stamps the job's album). extra entry keys
+  ignored; duplicates within the batch classify once and count in
+  `skipped` (existing `_plan_enqueue` behaviour). malformed batches
+  answer `400 {"error": …}` and queue nothing; combining `entries`
+  with `playlist_url` or `id` is rejected as ambiguous.
+- `explicit` is ignored for the entries shape: a batch never
+  bypasses ledger tombstones, even a one-entry batch. explicit
+  single-track redownload is unchanged.
+- `tests/test_batch_enqueue.py` (14 tests): validation unit tests
+  (source, list shape/cap, entry shape, url defaults) and http
+  tests against the real service with a stub yt-dlp that logs
+  every call and fails `--flat-playlist` — malformed batches queue
+  nothing, unauthenticated batch is 401, explicit on a batch does
+  not bypass a tombstone, defaults + album land on the job, and a
+  450-entry batch with present/deleted/failed/duplicate mixed in
+  pages 200 → 200 → 51 → 0 across resubmits (the failed job
+  re-queues), with no flat-playlist call in the stub log. version
+  assertions in the ledger/delete/history suites bumped to 1.3.0.
+
 ## 1.2.0 — 2026-12-11
 
 the download ledger + playlist paging (oz, Dec 11, 2026). deleting a
