@@ -40,7 +40,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-DELEGATE_VERSION = "1.0.0"
+DELEGATE_VERSION = "1.1.0"
 LRCLIB_API = "https://lrclib.net/api/get"
 USER_AGENT = "pond-delegate/%s" % DELEGATE_VERSION
 
@@ -321,6 +321,11 @@ def metadata_from_info(source, info, lease):
         artist = info.get("artist") or info.get("uploader") or ""
         title = info.get("title") or lease.get("title") or ""
         album = info.get("album") or lease.get("album") or ""
+    # supplied artist on the lease (master 1.5.0) is authoritative;
+    # master correction at registration enforces it either way, so
+    # an older delegate build still cannot mistag.
+    if lease.get("artist"):
+        artist = lease["artist"]
     if not title:
         title = lease.get("title") or lease.get("origin_id") or ""
     return {"artist": artist or "", "title": title or "",

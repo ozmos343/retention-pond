@@ -208,6 +208,7 @@ def load_state():
     if reset:
         save_queue()
     save_delegates()
+    _load_retag_jobs()
 
 
 def save_queue():
@@ -2682,6 +2683,372 @@ def _read_id3(mp3_path):
         return {}
 
 
+# ---------------------------------------------------------------- tags api
+# manual ID3 editor + manual retag trigger (1.5.0, oz Dec 11
+# 2026). POST /api/tags edits downloaded tracks only; POST
+# /api/retag re-runs correction on manual trigger only -- one
+# track, a selection, or all. no periodic retag exists.
+TAG_EDIT_FIELDS = ("artist", "title", "album", "year",
+                   "track_number", "lyrics")
+TAG_BULK_FIELDS = ("artist", "album")
+TAG_BULK_MAX_IDS = 500
+RETAG_MAX_IDS = 5000
+_tag_write_lock = threading.Lock()
+
+
+def entry_file_path(url):
+    """Resolve a stored audio/cover URL to a disk path inside the
+    audio dir (known prefix, plain basename, inside subdir), or
+    None. The URL comes from the library entry, never the
+    client, and is still validated."""
+    if not url:
+        return None
+    try:
+        path = urllib.parse.urlparse(url).path
+    except Exception:
+        return None
+    prefix_dirs = {"/youtube/": YT_DIR, "/soundcloud/": SC_DIR,
+                   "/suno-added/": SUNO_DIR}
+    for prefix, subdir in prefix_dirs.items():
+        if path.startswith(prefix):
+            name = urllib.parse.unquote(path[len(prefix):])
+            if not name or "/" in name or name in (".", ".."):
+                return None
+            full = os.path.join(subdir, name)
+            try:
+                if os.path.commonpath([full, subdir]) != subdir:
+                    return None
+            except ValueError:
+                return None
+            return full
+    return None
+
+
+def _validate_tag_fields(data, allowed):
+    """Validate an edit dict -> (fields, error). Unknown fields
+    are rejected (a typo must not silently no-op). Strings are
+    trimmed; empty string clears album/lyrics, artist/title must
+    stay non-empty. year: int or 'yyyy' string, normalized to
+    int; ''/null clears. track_number: int >= 1; ''/null
+    clears. bools are not ints here."""
+    if not isinstance(data, dict) or not data:
+        return None, "no tag fields supplied"
+    unknown = [k for k in data if k not in allowed]
+    if unknown:
+        return None, "unknown field(s): " + ", ".join(sorted(unknown))
+    fields = {}
+    for key, value in data.items():
+        if key in ("artist", "title", "album"):
+            if not isinstance(value, str):
+                return None, "%s must be a string" % key
+            value = value.strip()
+            if len(value) > 300:
+                return None, "%s too long (max 300)" % key
+            if key in ("artist", "title") and not value:
+                return None, "%s must stay non-empty" % key
+            fields[key] = value
+        elif key == "lyrics":
+            if not isinstance(value, str):
+                return None, "lyrics must be a string"
+            if len(value) > 200000:
+                return None, "lyrics too long (max 200000)"
+            fields[key] = value
+        elif key == "year":
+            if value is None or value == "":
+                fields[key] = None
+            elif isinstance(value, bool):
+                return None, "year must be an int or yyyy string"
+            elif isinstance(value, int):
+                if not 1000 <= value <= 9999:
+                    return None, "year out of range"
+                fields[key] = value
+            elif isinstance(value, str) and \
+                    re.fullmatch(r"\d{4}", value.strip()):
+                fields[key] = int(value.strip())
+            else:
+                return None, "year must be an int or yyyy string"
+        elif key == "track_number":
+            if value is None or value == "":
+                fields[key] = None
+            elif isinstance(value, bool) or \
+                    not isinstance(value, int) or \
+                    not 1 <= value <= 999:
+                return None, "track_number must be an int 1-999"
+            else:
+                fields[key] = value
+    return fields, None
+
+
+def apply_tag_edit(lib_id, fields, manual=True):
+    """Atomically apply tag fields to one library track: ID3
+    write (temp copy, write, read-back verify, replace) and
+    library update both land or neither does. On any failure the
+    original file bytes and entry are restored/untouched.
+    Returns (entry_copy, None) or (None, (code, error))."""
+    with _tag_write_lock:
+        with state_lock:
+            entry = None
+            for e in library:
+                if e.get("id") == lib_id:
+                    entry = e
+                    break
+            if entry is None:
+                return None, (404, "not in library")
+            before = dict(entry)
+        mp3_path = entry_file_path(before.get("audio_url"))
+        if not mp3_path or not os.path.exists(mp3_path):
+            return None, (500, "audio file not found; entry left alone")
+        tmp_path = mp3_path + ".tagtmp-" + secrets.token_hex(6)
+        backup_path = mp3_path + ".tagbak-" + secrets.token_hex(6)
+        try:
+            shutil.copy2(mp3_path, tmp_path)
+            _write_id3(tmp_path, fields)
+            readback = _read_id3(tmp_path)
+            for key, value in fields.items():
+                if readback.get(key) != value:
+                    raise RuntimeError(
+                        "id3 verify mismatch on %s" % key)
+            shutil.copy2(mp3_path, backup_path)
+            os.replace(tmp_path, mp3_path)
+            try:
+                with state_lock:
+                    live = None
+                    for e in library:
+                        if e.get("id") == lib_id:
+                            live = e
+                            break
+                    if live is None:
+                        raise RuntimeError("entry vanished mid-edit")
+                    for key, value in fields.items():
+                        live[key] = value
+                    if manual:
+                        mf = set(live.get("manual_fields") or [])
+                        mf.update(fields.keys())
+                        live["manual_fields"] = sorted(mf)
+                        live["tag_source"] = "manual"
+                        live["edited_at"] = now_iso()
+                    updated = dict(live)
+                save_library()
+            except Exception:
+                # roll the file back; library save is atomic
+                # (save_json) so a failed save left it unchanged,
+                # and the in-memory entry is restored below.
+                os.replace(backup_path, mp3_path)
+                with state_lock:
+                    for e in library:
+                        if e.get("id") == lib_id:
+                            e.clear()
+                            e.update(before)
+                raise
+            return updated, None
+        except Exception as e:
+            return None, (500, "tag write failed: %s" % str(e)[:200])
+        finally:
+            for path in (tmp_path, backup_path):
+                try:
+                    if os.path.exists(path):
+                        os.unlink(path)
+                except OSError:
+                    pass
+
+
+# ---- manual retag jobs ---------------------------------------------
+_retag_lock = threading.Lock()
+_retag_jobs = {}
+
+
+def _load_retag_jobs():
+    global _retag_jobs
+    data = load_json(RETAG_JOBS_FILE, {})
+    if isinstance(data, dict):
+        _retag_jobs = data
+        for job in _retag_jobs.values():
+            if job.get("state") in ("queued", "running"):
+                # a restart mid-retag: the pass is manual-only, so
+                # it does not resume itself; report it honestly.
+                job["state"] = "interrupted"
+
+
+def _save_retag_jobs():
+    # keep the last 20 jobs, newest first by creation
+    jobs = sorted(_retag_jobs.values(),
+                  key=lambda j: j.get("created_at") or "",
+                  reverse=True)[:20]
+    try:
+        save_json(RETAG_JOBS_FILE, {j["job_id"]: j for j in jobs})
+    except Exception:
+        pass
+
+
+def _retag_one(entry, force, dry_run):
+    """Correction re-run for one library entry. Returns the
+    per-track result record. dry_run computes the proposal and
+    writes no tags/library (lookup cache may populate)."""
+    lib_id = entry.get("id")
+    source = entry.get("source")
+    prefix_source, origin_id = _split_library_id(lib_id)
+    source = source or prefix_source
+    manual_fields = entry.get("manual_fields") or []
+    manual = {f: entry.get(f) for f in manual_fields
+              if f in ("artist", "title", "album")}
+    mp3_path = entry_file_path(entry.get("audio_url"))
+    correction = correct_tags(
+        source=source, origin_id=origin_id,
+        raw_title=entry.get("title") or "",
+        uploader=entry.get("artist") or "",
+        native_artist=entry.get("artist") or "",
+        native_title=entry.get("title") or "",
+        native_album=entry.get("album") or "",
+        supplied={"artist": entry.get("supplied_artist")},
+        manual=manual, mp3_path=mp3_path,
+        duration=entry.get("duration"), force=force)
+    tags = correction["tags"]
+    proposed = {}
+    for field in ("artist", "title", "album"):
+        if tags[field] != (entry.get(field) or ""):
+            proposed[field] = tags[field]
+    # manual fields blocked a change the automation wanted:
+    blocked = []
+    if manual and not force:
+        # recompute without manual to see what was suppressed
+        auto = correct_tags(
+            source=source, origin_id=origin_id,
+            raw_title=entry.get("title") or "",
+            uploader=entry.get("artist") or "",
+            native_artist=entry.get("artist") or "",
+            native_title=entry.get("title") or "",
+            native_album=entry.get("album") or "",
+            supplied={"artist": entry.get("supplied_artist")},
+            manual={}, mp3_path=None,
+            duration=entry.get("duration"), force=force,
+            allow_network=False)
+        for field in manual:
+            if auto["tags"].get(field) != entry.get(field):
+                blocked.append(field)
+    result = {"id": lib_id, "category": correction["category"],
+              "tag_source": correction["tag_source"],
+              "tag_confidence": correction["tag_confidence"],
+              "tag_review": correction["tag_review"],
+              "proposed": proposed, "blocked_manual": blocked,
+              "changed": False, "error": None}
+    # id3 vs library divergence, for the dry-run report
+    if mp3_path and os.path.exists(mp3_path):
+        id3 = _read_id3(mp3_path)
+        div = {f: {"id3": id3.get(f), "library": entry.get(f)}
+               for f in ("artist", "title", "album")
+               if (id3.get(f) or "") != (entry.get(f) or "")}
+        if div:
+            result["id3_divergence"] = div
+    if dry_run or not proposed:
+        if blocked and not proposed:
+            result["category"] = "manual-excluded"
+        return result
+    fields = dict(proposed)
+    updated, err = apply_tag_edit(lib_id, fields, manual=False)
+    if err:
+        result["error"] = err[1]
+        return result
+    # audit fields ride along outside the atomic tag edit
+    with state_lock:
+        for e in library:
+            if e.get("id") == lib_id:
+                e["tag_source"] = correction["tag_source"]
+                e["tag_confidence"] = correction["tag_confidence"]
+                e["tag_review"] = correction["tag_review"]
+                if correction["mb_recording_id"]:
+                    e["mb_recording_id"] = \
+                        correction["mb_recording_id"]
+                if correction["acoustid_id"]:
+                    e["acoustid_id"] = correction["acoustid_id"]
+                if correction["supplied_artist"]:
+                    e["supplied_artist"] = \
+                        correction["supplied_artist"]
+    save_library()
+    result["changed"] = True
+    return result
+
+
+def _run_retag_job(job_id):
+    with _retag_lock:
+        job = _retag_jobs.get(job_id)
+    if not job:
+        return
+    job["state"] = "running"
+    _save_retag_jobs()
+    for lib_id in job["_ids"]:
+        with state_lock:
+            entry = None
+            for e in library:
+                if e.get("id") == lib_id:
+                    entry = dict(e)
+                    break
+        if entry is None:
+            result = {"id": lib_id, "category": "error",
+                      "changed": False, "error": "not in library",
+                      "proposed": {}, "blocked_manual": []}
+        else:
+            try:
+                result = _retag_one(entry, job["force"],
+                                    job["dry_run"])
+            except Exception as e:
+                result = {"id": lib_id, "category": "error",
+                          "changed": False,
+                          "error": str(e)[:200], "proposed": {},
+                          "blocked_manual": []}
+        job["results"].append(result)
+        job["done"] += 1
+        if result.get("changed") or \
+                (job["dry_run"] and result.get("proposed")):
+            job["changed"] += 1
+        if result.get("blocked_manual"):
+            job["skipped_manual"] += 1
+        if result.get("error"):
+            job["errors"] += 1
+        if result.get("tag_review"):
+            job["flagged_review"] += 1
+        cat = result.get("category") or "unchanged"
+        job["categories"][cat] = job["categories"].get(cat, 0) + 1
+        _save_retag_jobs()
+    job["state"] = "done"
+    job["finished_at"] = now_iso()
+    _save_retag_jobs()
+
+
+def start_retag(ids, force=False, dry_run=False):
+    """Start a manual retag job -> (job, None) or (None, error).
+    One retag at a time: it is rate-limited against musicbrainz
+    and a second concurrent pass would only contend."""
+    with _retag_lock:
+        for job in _retag_jobs.values():
+            if job.get("state") in ("queued", "running"):
+                return None, ("retag already running: "
+                              + job["job_id"])
+        job_id = "retag-" + secrets.token_hex(6)
+        job = {"job_id": job_id, "state": "queued", "done": 0,
+               "total": len(ids), "changed": 0,
+               "skipped_manual": 0, "errors": 0,
+               "flagged_review": 0, "categories": {},
+               "force": bool(force), "dry_run": bool(dry_run),
+               "created_at": now_iso(), "finished_at": None,
+               "results": [], "_ids": list(ids)}
+        _retag_jobs[job_id] = job
+    _save_retag_jobs()
+    threading.Thread(target=_run_retag_job, args=(job_id,),
+                     daemon=True).start()
+    return job, None
+
+
+def retag_job_view(job):
+    """Public progress shape (player contract): state/done/total/
+    changed/skipped_manual/errors, plus additive audit fields."""
+    return {k: job.get(k) for k in (
+        "job_id", "state", "done", "total", "changed",
+        "skipped_manual", "errors", "flagged_review",
+        "categories", "force", "dry_run", "created_at",
+        "finished_at", "results")}
+
+
+
 # ---------------------------------------------------------------- HTTP
 # cors allowlist, from CORS_ORIGINS (comma-separated origins). an entry
 # supports a `*` glob for one dns-label segment (`*` = [a-z0-9-]+), so
@@ -2824,6 +3191,14 @@ class Handler(BaseHTTPRequestHandler):
                 jobs = sorted(queue, key=lambda j: j.get("added_at", ""),
                               reverse=True)
             return self._json(200, jobs)
+        m = re.fullmatch(r"/api/retag/([^/]+)", path)
+        if m:
+            if not self._require_auth():
+                return
+            job = _retag_jobs.get(urllib.parse.unquote(m.group(1)))
+            if not job:
+                return self._json(404, {"error": "no such retag job"})
+            return self._json(200, retag_job_view(job))
         if path == "/api/history":
             if not self._require_auth():
                 return
@@ -2927,6 +3302,14 @@ class Handler(BaseHTTPRequestHandler):
             if not self._require_auth():
                 return
             return self._delete()
+        if path == "/api/tags":
+            if not self._require_auth():
+                return
+            return self._tags()
+        if path == "/api/retag":
+            if not self._require_auth():
+                return
+            return self._retag()
         if path == "/api/cancel":
             if not self._require_auth():
                 return
@@ -3879,13 +4262,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"ok": True})
 
     def _entry_file(self, url):
-        """Resolve a stored audio/cover URL to a disk path inside the
-        audio dir. The URL comes from the library entry, never from the
-        client — but it is still validated: known prefix, plain
-        basename, inside the expected subdir. Returns the path, or
-        None when the URL does not resolve to a service file."""
-        if not url:
-            return None
+        return entry_file_path(url)
         try:
             path = urllib.parse.urlparse(url).path
         except Exception:
@@ -3979,6 +4356,91 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"ok": True, "id": lib_id, "deleted": deleted,
                          "history_purged": history_purged,
                          "queue_purged": queue_purged})
+
+
+    def _tags(self):
+        """POST /api/tags (1.5.0): manual ID3 editor, pond-side.
+        single {id, artist?, title?, album?, year?,
+        track_number?, lyrics?} -> {ok, entry}; bulk {ids:[...],
+        set:{artist?, album?}} -> {results:[{id, ok, entry?|
+        error?}]}, partial success, each track atomic, ids capped
+        at TAG_BULK_MAX_IDS. downloaded tracks only: seed/unknown
+        ids 404 like delete. auth identical to /api/delete
+        (session cookie or machine bearer). cover replace is not
+        in v1. edits record tag_source manual + edited_at +
+        per-field manual_fields; correction/backfill never
+        overwrite a manual field without force retag."""
+        data = self._body()
+        if "ids" in data or "set" in data:
+            ids = data.get("ids")
+            if not isinstance(ids, list) or not ids or \
+                    not all(isinstance(i, str) and i for i in ids):
+                return self._json(400, {"error":
+                                        "ids must be a non-empty "
+                                        "list of strings"})
+            if len(ids) > TAG_BULK_MAX_IDS:
+                return self._json(400, {"error":
+                                        "ids capped at %d"
+                                        % TAG_BULK_MAX_IDS})
+            fields, error = _validate_tag_fields(
+                data.get("set") or {}, TAG_BULK_FIELDS)
+            if error:
+                return self._json(400, {"error": error})
+            results = []
+            for lib_id in dict.fromkeys(ids):
+                entry, err = apply_tag_edit(lib_id, fields)
+                if err:
+                    results.append({"id": lib_id, "ok": False,
+                                    "error": err[1]})
+                else:
+                    results.append({"id": lib_id, "ok": True,
+                                    "entry": entry})
+            return self._json(200, {"results": results})
+        lib_id = data.get("id")
+        if not lib_id or not isinstance(lib_id, str):
+            return self._json(400, {"error": "missing id"})
+        fields, error = _validate_tag_fields(
+            {k: v for k, v in data.items() if k != "id"},
+            TAG_EDIT_FIELDS)
+        if error:
+            return self._json(400, {"error": error})
+        entry, err = apply_tag_edit(lib_id, fields)
+        if err:
+            return self._json(err[0], {"error": err[1]})
+        return self._json(200, {"ok": True, "entry": entry})
+
+    def _retag(self):
+        """POST /api/retag (1.5.0): manual correction re-trigger.
+        {ids:[...]} or {all:true}; force:true overwrites manual
+        fields too (default false: manual + supplied locks hold);
+        dry_run:true computes proposals, writes no tags (the
+        backfill report path). async: {job_id, queued} now,
+        GET /api/retag/<job_id> for progress. auth identical to
+        /api/delete. this and post-download are the only times
+        correction runs -- no periodic retag exists."""
+        data = self._body()
+        force = bool(data.get("force"))
+        dry_run = bool(data.get("dry_run"))
+        if data.get("all"):
+            with state_lock:
+                ids = [e["id"] for e in library]
+        else:
+            ids = data.get("ids")
+            if not isinstance(ids, list) or not ids or \
+                    not all(isinstance(i, str) and i for i in ids):
+                return self._json(400, {"error":
+                                        "ids must be a non-empty "
+                                        "list, or send all:true"})
+            if len(ids) > RETAG_MAX_IDS:
+                return self._json(400, {"error":
+                                        "ids capped at %d"
+                                        % RETAG_MAX_IDS})
+            ids = list(dict.fromkeys(ids))
+        job, error = start_retag(ids, force=force, dry_run=dry_run)
+        if error:
+            return self._json(409, {"error": error})
+        return self._json(200, {"job_id": job["job_id"],
+                                "queued": job["total"]})
 
     def _clear_done(self):
         # the body, if any, is drained so a keep-alive connection is
