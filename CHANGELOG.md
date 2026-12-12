@@ -1,5 +1,38 @@
 # changelog
 
+## 1.5.2 — 2026-12-12
+
+delegate resilience + age-gate classification. drain running
+throughout; no protocol change, delegate floor unchanged.
+
+- age-gate is not a wall: "sign in to confirm your age" contains
+  the bot-check wall pattern, so age-gated tracks classified
+  wall=True, requeued without consuming attempts, and counted
+  toward the breaker — a cluster could pause the drain and the
+  tracks cycled forever. age-gate patterns now check before
+  wall patterns in delegate (1.2.0) and master re-derivation
+  alike; age failures are ordinary (attempt cap, then failed,
+  resubmit retries if cookies arrive), never breaker/exclusion.
+  bot sign-in stays wall. master correction covers old
+  delegates reporting wall=True for age-gated tracks.
+- delegate death-cause logging: signal names + clean exit
+  codes, unhandled-exception traceback + code 1, atexit final
+  `exiting: reason=... code=...` line. heartbeat/renew/claim
+  loops and delivery wrappers catch unexpected exceptions
+  (dns/disk/encoding surprises), log tracebacks, and retry
+  with backoff — master-unreachable is a state, not death.
+  held-artifact flush behavior unchanged.
+- supervision story in delegate/README (systemd template +
+  death-cause table) and `delegate/watchdog.sh` reference
+  supervisor for no-systemd hosts, generalized from the vm
+  instance (which keeps its own watchdog; pid/start contract
+  unchanged).
+- mutagen-missing log once per run instead of once per track
+  (master rewrites id3 at registration; it was spam).
+- tests: age-gate both sides master+delegate, delegate-fail
+  integration (attempt consumed, no streak/exclusion),
+  loop-survival and mutagen-once delegate tests.
+
 ## 1.5.1 — 2026-12-11
 
 - album lookup fix: the correction pass queried musicbrainz with

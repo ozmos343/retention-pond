@@ -82,6 +82,43 @@ a healthy startup logs the config (never the token), then
 `hello ok: delegate_id ..., heartbeat 30s, lease 600s`, then job
 lines as work arrives. idle polling is quiet.
 
+## supervision (production)
+
+run the delegate under a supervisor, always. it is designed to
+survive master outages and its own job failures, but the process
+itself can still die — vm replacement, oom, a kill — and an
+unsupervised delegate dies silently mid-drain. two supported
+shapes:
+
+- **systemd** on a real box: unit template below
+  (`Restart=on-failure`, env file chmod 600, generous
+  `TimeoutStopSec` so sigterm can drain in-flight jobs).
+- **`watchdog.sh`** (in this directory) where systemd is not
+  available — containers, ephemeral vms, laptops. reference
+  implementation: point it at a directory holding a foreground
+  `start.sh` launcher; it writes `delegate.pid`, restarts on
+  any exit with backoff (10s doubling to 300s, reset after a
+  10-minute run), and logs exit code + runtime per death into
+  `delegate.log`. to stop for real, kill the watchdog first,
+  then the delegate pid — killing only the delegate restarts
+  it, by design.
+
+death-cause log lines, so the next silent death is not silent:
+
+- delegate final line on every foreseen exit path:
+  `exiting: reason=<...> code=<...>` — clean drain after
+  sigterm/sigint is code 0, unhandled exception is code 1 with
+  a full traceback above it, config/version-floor refusal is
+  code 2, a second signal during drain exits 130 immediately.
+- signal receipt logs the signal name; heartbeat/claim/renew/
+  delivery failures log tracebacks and retry with backoff —
+  master-unreachable (including dns failure) is a retry state,
+  never process death, and held artifacts flush on reconnect.
+- **no delegate final line at all** means sigkill, oom, or the
+  machine went away — atexit cannot run. the supervisor's
+  exit-code line is then the whole record; read the two
+  together.
+
 ## systemd unit
 
 ```ini
@@ -149,7 +186,12 @@ plain language when it does.
   prevent.
 - **wall breaker:** per source, identical to the master's —
   5 consecutive wall-signature failures (player-api 403 /
-  storyboard-only / bot-check) pause that source for 30m,
+  storyboard-only / bot-check) pause that source for 30m.
+  age-gated tracks ("sign in to confirm your age") are checked
+  before the wall patterns and are ordinary failures, not
+  walls: they consume attempts and cap out, because no egress
+  change fixes a per-track age gate — cookies do, later, via
+  resubmit.
   doubling to 4h, then exactly one half-open probe job. success
   resets. wall state rides every heartbeat, so the master routes
   around a walled delegate instead of feeding it jobs to fail.
@@ -183,8 +225,11 @@ plain language when it does.
   box has node; a nodeless delegate should fetch what it can
   rather than die on an unknown-runtime error).
 - **shutdown:** sigterm/sigint stops claiming and lets in-flight
-  jobs finish. a second signal exits immediately — leases expire
-  master-side and held artifacts stay on disk for the next run.
+  jobs finish, then exits 0 with a final
+  `exiting: reason=... code=0` line. a second signal exits 130
+  immediately — leases expire master-side and held artifacts
+  stay on disk for the next run. see "supervision" above for
+  the full death-cause table.
 
 ## security notes
 
@@ -230,7 +275,7 @@ sudo systemctl restart pond-delegate
 python3 delegate/tests/test_delegate.py
 ```
 
-unittest, no network: wall signature, breaker transitions
+unittest, no network: wall/age-gate signature, breaker transitions
 (including half-open probe and pause doubling to the 4h cap),
 pacing cooldown, config parsing (including
 no-check-certificates defaulting off), hold/retry state file
