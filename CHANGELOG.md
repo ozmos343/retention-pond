@@ -39,6 +39,8 @@ delegate-zero pacing below.
   per delegate per source + 5s/jitter cooldown after each job.
 - delegate-zero: the master's own workers claim through the same
   path with the same caps/pacing/wall table and no priority.
+  `POND_ZERO_SOURCES` env restricts which sources zero may claim
+  (operator lever for a known-walled master egress).
   external wall state persists in `delegates.json`; zero's youtube
   breaker stays in-memory as in 1.3.1. `youtube_wall` status field
   unchanged; `delegates[]` added to `/api/status`.

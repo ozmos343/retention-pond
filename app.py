@@ -117,6 +117,15 @@ PORT = int(ENV.get("PORT", "8471"))
 # comma-separated absolute dirs; unset (the usual case) keeps the
 # suno seed dirs above. an instance with no seed library just leaves
 # this unset and suno dedup falls back to library + active queue.
+# delegate-zero source restriction (1.4.0): comma-separated sources
+# the master's own workers may claim. unset = all. the operator
+# lever for taking a walled master egress out of rotation for a
+# source without waiting for its breaker to trip (a restart resets
+# the in-memory breaker, so after a deploy the master would
+# otherwise re-probe a known wall with real jobs).
+ZERO_SOURCES = [x.strip() for x in
+                ENV.get("POND_ZERO_SOURCES", "").split(",")
+                if x.strip() in KNOWN_SOURCES] or list(KNOWN_SOURCES)
 _seed_dirs = ENV.get("SEED_DIRS", "")
 if _seed_dirs.strip():
     SEED_DIRS = [d.strip() for d in _seed_dirs.split(",") if d.strip()]
@@ -1170,6 +1179,7 @@ def _zero_delegate_locked():
     state_lock. Created on first sight; never revocable, no token."""
     for d in delegates:
         if d.get("delegate_id") == ZERO_DELEGATE_ID:
+            d["sources"] = list(ZERO_SOURCES)
             return d
     zero = {"delegate_id": ZERO_DELEGATE_ID, "name": "master",
             "token_hash": None, "created_at": now_iso(),
