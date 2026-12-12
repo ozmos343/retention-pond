@@ -104,6 +104,18 @@ class PrecedenceTest(unittest.TestCase):
         self.assertEqual(r["tag_source"], "supplied-catalog")
         self.assertEqual(r["category"], "supplied-catalog")
 
+    def test_catalog_fills_explicit_none_supplied(self):
+        # regression: job dicts pass supplied artist/title as
+        # explicit None when absent
+        r = correct(origin_id="Rr77AdXa4hA",
+                    raw_title="Cee lo - fuck you (cover)",
+                    uploader="gmcfosho", native_artist="Cee lo",
+                    native_title="fuck you (cover)",
+                    supplied={"artist": None, "title": None,
+                              "album": None})
+        self.assertEqual(r["tags"]["artist"], "gmcfosho")
+        self.assertEqual(r["tag_source"], "supplied-catalog")
+
     def test_manual_beats_supplied(self):
         r = correct(raw_title="x - y", native_artist="supplied guy",
                     native_title="y",

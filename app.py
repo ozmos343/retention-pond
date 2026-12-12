@@ -1216,8 +1216,13 @@ def correct_tags(*, source, origin_id, raw_title, uploader,
     cat = catalog_entry(source, origin_id)
     if cat:
         supplied = dict(supplied)
-        supplied.setdefault("artist", cat.get("artist"))
-        supplied.setdefault("title", cat.get("title"))
+        # job-supplied dicts carry explicit None for absent
+        # fields; setdefault would keep the None and the catalog
+        # would never apply (caught live in the rucka drain).
+        if not supplied.get("artist"):
+            supplied["artist"] = cat.get("artist")
+        if not supplied.get("title"):
+            supplied["title"] = cat.get("title")
         supplied["_catalog"] = True
     locks = {}
     if not force:
