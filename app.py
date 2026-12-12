@@ -159,9 +159,22 @@ def load_json(path, default):
 
 
 def save_json(path, data):
+    # state files are 0600 (1.4.1): delegates.json holds token
+    # hashes, queue/library/history/ledger hold the operator's
+    # collection -- none of it is world-readable business. fchmod
+    # because a leftover .tmp from an older version may already
+    # exist with looser mode; os.open's mode only applies on
+    # creation. the atomic replace then carries 0600 to the target.
     tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(data, f, indent=2)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as f:
+            fd = None
+            json.dump(data, f, indent=2)
+    finally:
+        if fd is not None:
+            os.close(fd)
     os.replace(tmp, path)
 
 

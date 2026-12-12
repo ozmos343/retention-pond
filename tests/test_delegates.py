@@ -641,6 +641,87 @@ class DelegateContractTest(unittest.TestCase):
         self.assertFalse(status["open"])
         self.assertEqual(status["wall_streak"], 0)
 
+    def test_wall_state_survives_master_restart(self):
+        # 1.4.1 audit question: external delegate wall state
+        # (streak, open_until) must survive a master restart --
+        # delegates.json is the record, load_state reloads it.
+        # simulate restart: persist, wipe memory, load_state.
+        delegate_id, token = self.make_delegate()
+        for i in range(app.YT_WALL_THRESHOLD):
+            self.add_job("vid%d" % i)
+        self.add_job("sc1", "soundcloud")
+        for i in range(app.YT_WALL_THRESHOLD):
+            self.clear_pacing()
+            lease = self.claim(token, max_jobs=1)[0]
+            self.wall_fail(token, lease)
+        with app.state_lock:
+            entry = app._delegate_by_id_locked(
+                delegate_id)["wall"]["youtube"]
+            self.assertEqual(entry["streak"],
+                             app.YT_WALL_THRESHOLD)
+            open_until = entry["open_until"]
+            self.assertGreater(open_until, time.time())
+            token_hash = app._delegate_by_id_locked(
+                delegate_id)["token_hash"]
+        app.save_queue()
+        app.save_library()
+        app.save_history()
+        app.save_ledger()
+        app.save_delegates()
+        # --- simulated restart ---
+        with app.state_lock:
+            app.queue = []
+            app.library = []
+            app.history = []
+            app.ledger = []
+            app.delegates = []
+            app._yt_breaker.update(streak=0, open_until=0.0,
+                                   pause=app.YT_WALL_PAUSE_START,
+                                   probing=False)
+        app.load_state()
+        with app.state_lock:
+            record = app._delegate_by_id_locked(delegate_id)
+            self.assertIsNotNone(record)
+            self.assertEqual(record["token_hash"], token_hash)
+            entry = record["wall"]["youtube"]
+            self.assertEqual(entry["streak"],
+                             app.YT_WALL_THRESHOLD)
+            self.assertEqual(entry["open_until"], open_until)
+            entry["next_claim_at"] = 0.0   # isolate breaker, not pacing
+        # during cooldown: no youtube offered, soundcloud flows
+        leases = app.claim_jobs(delegate_id, 2)
+        self.assertEqual([l["source"] for l in leases],
+                         ["soundcloud"])
+        # after cooldown: half-open probe may claim youtube once
+        leases = app.claim_jobs(delegate_id, 1,
+                                now=open_until + 1)
+        self.assertEqual([l["source"] for l in leases], ["youtube"])
+
+    def test_state_files_written_0600(self):
+        # 1.4.1: state files (token hashes, collection) are not
+        # world-readable, even when replacing a 0644 file or a
+        # leftover 0644 .tmp.
+        import stat
+        path = os.path.join(self.tmp, "perm-probe.json")
+        with open(path, "w") as f:
+            f.write("{}")
+        os.chmod(path, 0o644)
+        with open(path + ".tmp", "w") as f:
+            f.write("{}")
+        os.chmod(path + ".tmp", 0o644)
+        app.save_json(path, {"x": 1})
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        for save, state_path in (
+                (app.save_queue, app.QUEUE_FILE),
+                (app.save_library, app.LIBRARY_FILE),
+                (app.save_history, app.HISTORY_FILE),
+                (app.save_ledger, app.LEDGER_FILE),
+                (app.save_delegates, app.DELEGATES_FILE)):
+            save()
+            self.assertEqual(
+                stat.S_IMODE(os.stat(state_path).st_mode), 0o600,
+                state_path)
+
     def test_status_delegates_shape(self):
         _, token = self.make_delegate()
         self.req("POST", "/api/delegate/hello", token=token,
