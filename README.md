@@ -179,7 +179,9 @@ a breaking change to an existing one.
 | `POST /api/cancel` | passcode session | cancels a job by `job_id`; queued/failed jobs are removed at once, downloading/tagging jobs are flagged and the worker abandons them (job removed, partial file deleted); done jobs get 400 |
 
 job lifecycle: `queued → downloading → tagging → done | failed`.
-3 workers, 5s cooldown per worker after each job.
+3 workers (delegate-zero, below), 5s cooldown per worker after
+each job; wall failures requeue without consuming attempts,
+ordinary failures requeue until attempt 3 (1.4.0).
 
 a cancelled job leaves the queue entirely: a queued or failed job is
 removed by the cancel call itself; a downloading or tagging job is
@@ -325,6 +327,96 @@ explicit single-track submission. combining `entries` with
 batch answers `400 {"error": …}` and queues nothing. auth is the
 same as every enqueue path (passcode session or machine bearer).
 
+**delegates (1.4.0).** the pond can hand download jobs to delegate
+processes on other machines — other egresses — while queue, library
+and ledger stay authoritative here. why: youtube walled this box's
+ip at the player api on dec 11, 2026 (403 on the innertube player
+endpoint, storyboard-only formats, cookie-independent) while the
+same tracks extracted cleanly from other egresses. egress reputation
+per source is the scarce resource; delegates turn a wall into
+routing. a pond with zero delegates behaves as before, except the
+master's own workers are now delegate-zero through the same claim
+path (same leases, pacing and wall table — see below). spec:
+`delegate-vs-p2p-sketch.md` §3 in the specs repo. the delegate
+program lives in `delegate/` in this repo; `delegate/README.md` is
+the install/run guide for a fresh box.
+
+operator endpoints (passcode session or machine bearer):
+
+| method + path | what it does |
+|---|---|
+| `POST /api/delegates` `{name, sources?, concurrency?}` | create a delegate; `201 {delegate_id, token}` — token shown once, only its sha256 hash is stored |
+| `GET /api/delegates` | list delegates (never token hashes) |
+| `DELETE /api/delegates/{id}` | revoke: new claims/hello/heartbeat get 401, existing leases may still complete/fail or expire; delegate-zero cannot be revoked |
+
+delegate endpoints (`Authorization: Bearer <token>`, scoped to
+exactly these — a delegate token presented to enqueue, delete,
+library, status, or anything else gets 401, test-asserted):
+
+| method + path | what it does |
+|---|---|
+| `POST /api/delegate/hello` `{version, sources, concurrency, hostname}` | announce; below the protocol floor (`min_delegate_version` in the reply) gets 426 with an explanation. hello narrows, never widens, operator-granted sources; concurrency is the lower of operator cap and self-cap |
+| `POST /api/delegate/heartbeat` `{load, disk_free_bytes, wall}` | every 30s; wall is per-source `{state, streak, cooldown_until}` as the delegate sees it |
+| `POST /api/delegate/claim` `{max_jobs}` | claim queued jobs under 600s leases: `{leases: [{job_id, lease_id, expires_at, source, origin_id, title, url, album, attempt}]}` |
+| `POST /api/delegate/lease/renew` `{lease_id}` | extend a held lease by 600s |
+| `PUT /api/delegate/jobs/{job_id}/artifact` | upload the finished mp3: headers `X-Lease-Id`, `X-Artifact-Sha256`; single PUT, 50mb cap enforced while streaming |
+| `POST /api/delegate/jobs/{job_id}/complete` `{lease_id, sha256, metadata, cover}` | atomic registration (below); cover is `{sha256, bytes_base64}` jpeg or null |
+| `POST /api/delegate/jobs/{job_id}/fail` `{lease_id, error, wall_signature}` | report failure; returns `{disposition: "requeued"\|"failed"}` |
+
+semantics, precisely:
+
+- **leases.** claiming moves a job to `downloading` and stamps
+  `{delegate_id, lease_id, lease_expires_at}`. renew at half-life;
+  expiry returns the job to `queued` with attempt count unchanged
+  (the job didn't fail, the delegate vanished). a delegate silent
+  for 120s is `online: false` in status; leases expire on their own
+  schedule regardless.
+- **artifact return.** uploads stage outside the audio dir
+  (`staged/`), sha256 verified against the header, ffprobe-verified
+  (decodable audio, duration sane; metadata duration must agree
+  within ±10% at complete). verification failure is 422 and the job
+  stays leased. upload is idempotent per (job, sha256); different
+  bytes under a live lease overwrite the staged file, `complete`
+  pins the sha that counts. no resumable chunking in v1 — retry the
+  whole PUT. the library filename is derived master-side from
+  validated metadata, never from delegate-supplied paths.
+- **complete is atomic and idempotent.** under the state lock:
+  staged file moves into the audio dir, library entry appends,
+  ledger flips/creates present, job goes `done`. a retry acks
+  `done` again; a second delegate completing the same job gets
+  `already_done` and its bytes are discarded. **tombstone race:** a
+  ledger tombstone newer than the claim wins — staged file
+  discarded, job `done` with `discarded: "tombstoned"`, delegate
+  acked 200. a tombstone older than the claim (explicit redownload)
+  registers normally.
+- **failure semantics.** wall failure (master re-derives the youtube
+  wall signature from the error text rather than trusting the flag
+  alone): job requeues immediately, attempt count unchanged,
+  delegate-source streak increments. ordinary failure: attempt
+  increments, requeues until attempt 3, then `failed` — retryable
+  from the ui, and failed downloads still retry on resubmit.
+- **wall state + routing.** per delegate per source:
+  `{state: healthy|suspect|walled|cooldown, streak,
+  cooldown_until, last_success_at}`. 5 consecutive wall failures
+  pause that source for that delegate 30m, doubling to 4h, one
+  half-open probe, success resets — the 1.3.1 breaker, generalized.
+  the master never offers a source a delegate is walled/cooldown
+  on (except the probe); suspect delegates (streak 1–4) still get
+  work. master-observed outcomes win over heartbeat-reported state,
+  except a delegate reporting itself walled is honoured. pacing:
+  at most 2 concurrent jobs per delegate per source, 5s + jitter
+  cooldown after each job before that delegate claims that source
+  again — fresh ips drain bulk catalogs over hours, not minutes,
+  on purpose. delegate-zero gets no claim priority; caps bound
+  everyone. external delegates' wall state persists in
+  `delegates.json`; delegate-zero's youtube breaker stays in-memory
+  as in 1.3.1 (a restart resets it; `youtube_wall` in status is
+  that same fact).
+- **status.** `GET /api/status` gains `delegates: [{delegate_id,
+  name, online, sources, active_leases, is_zero, revoked, wall}]`
+  (additive). the /add ui renders one phone-first line per delegate
+  under the disk meter.
+
 a library entry: `id` (`yt:<video-id>` / `sc:<track-id>` /
 `suno:<clip-id>`), `title`, `artist`, `album`, `duration` (seconds),
 `audio_url`, `cover_url` (or null), `added_at`, `origin_url`, `source`,
@@ -333,10 +425,15 @@ a library entry: `id` (`yt:<video-id>` / `sc:<track-id>` /
 `GET /api/status` answers:
 
 ```json
-{"version": "1.3.1", "max_workers": 3,
+{"version": "1.4.0", "max_workers": 3,
  "disk": {"total_bytes": 0, "free_bytes": 0, "used_bytes": 0, "music_audio_bytes": 0},
  "queue": {"queued": 0, "downloading": 0, "done": 0, "failed": 0},
- "youtube_wall": {"open": false, "cooldown_until": null, "wall_streak": 0}}}
+ "youtube_wall": {"open": false, "cooldown_until": null, "wall_streak": 0},
+ "delegates": [{"delegate_id": "dlg_zero", "name": "master", "online": true,
+                "sources": ["youtube", "soundcloud", "suno"],
+                "active_leases": 0, "is_zero": true, "revoked": false,
+                "wall": {"youtube": {"state": "healthy", "streak": 0,
+                                     "cooldown_until": null}}}]}}
 ```
 
 **one wrinkle, documented so a new client author doesn't trip on it:**

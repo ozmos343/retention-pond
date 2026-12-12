@@ -1,5 +1,63 @@
 # changelog
 
+## 1.4.0 — 2026-12-11
+
+master/delegate (oz-approved Dec 11, 2026, after the 1.3.1 wall:
+youtube walled this box's ip while other egresses extracted the
+same tracks cleanly — egress reputation per source is the scarce
+resource, so downloads now happen in several places while queue,
+library and ledger stay authoritative here). spec:
+`delegate-vs-p2p-sketch.md` §3 (specs repo). additive only: a pond
+with zero delegates behaves as 1.3.1, except failure semantics and
+delegate-zero pacing below.
+
+- operator delegate management: `POST /api/delegates` creates a
+  delegate and shows its bearer token once (only the sha256 hash is
+  stored in `delegates.json`), `GET /api/delegates` lists,
+  `DELETE /api/delegates/{id}` revokes. delegate tokens are scoped
+  to `/api/delegate/*` (hello, heartbeat, claim, lease renew,
+  artifact upload, complete, fail) and get 401 on every other
+  surface, public ones included — test-asserted.
+- leases: 600s, renewable, expiry requeues with attempt unchanged.
+  heartbeat 30s carrying per-source wall state; 120s silence =
+  offline in status. hello enforces a protocol version floor (426).
+- artifact return: single PUT ≤50mb, cap enforced while streaming,
+  sha256 header verified, ffprobe verification (audio stream +
+  duration; metadata duration must agree ±10%), staged outside the
+  audio dir, idempotent per (job, sha256). complete registers
+  atomically under the state lock (file move + library + ledger +
+  job done), is idempotent, first complete wins, and a ledger
+  tombstone newer than the claim discards the artifact
+  (`discarded: "tombstoned"`). cover rides in complete as base64
+  jpeg (≤2mb, magic + sha checked). filenames derived master-side.
+- failure semantics: wall failures requeue without consuming
+  attempts and feed the per-delegate-per-source breaker (5 → pause
+  30m doubling to 4h, half-open probe, success resets — the 1.3.1
+  breaker generalized; master re-derives the youtube wall
+  signature). ordinary failures consume attempts, cap 3, then
+  `failed` (ui retry / resubmit unchanged). pacing: 2 concurrent
+  per delegate per source + 5s/jitter cooldown after each job.
+- delegate-zero: the master's own workers claim through the same
+  path with the same caps/pacing/wall table and no priority.
+  external wall state persists in `delegates.json`; zero's youtube
+  breaker stays in-memory as in 1.3.1. `youtube_wall` status field
+  unchanged; `delegates[]` added to `/api/status`.
+- /add ui renders one phone-first line per delegate under the disk
+  meter (name, online/offline, per-source wall state in plain
+  words, active leases).
+- delegate program in `delegate/` (same repo, shared pipeline):
+  outbound-only polling, per-source breaker + pacing, lease
+  renewal, artifact hold-and-retry across master outages. see
+  `delegate/README.md`.
+- tests: `tests/test_delegates.py` (16 contract tests: token scope
+  rejection, claim/lease/renew/expiry, heartbeat wall routing,
+  upload idempotency/sha/oversize/ffprobe rejection, tombstone
+  race both directions, wall requeue + breaker, attempt cap,
+  pacing caps/cooldown, revocation with in-flight complete,
+  delegate-zero path, status shape); ui jsdom 112 → 127 checks;
+  existing suites updated for the version string and the
+  delegate-zero youtube concurrency cap.
+
 ## 1.3.1 — 2026-12-11
 
 youtube-wall hardening. Dec 11 evening, youtube walled the box at
