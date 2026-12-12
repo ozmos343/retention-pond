@@ -1,5 +1,32 @@
 # changelog
 
+## 1.3.1 — 2026-12-11
+
+youtube-wall hardening. Dec 11 evening, youtube walled the box at
+the player-API layer: HTTP 403 on the player API JSON for every
+client (tv, tv_downgraded, web_safari, android_vr, visionos), with
+or without cookies, so yt-dlp saw only storyboard images and all
+323 batch jobs failed "requested format is not available". yt-dlp
+and yt-dlp-ejs were already latest stable, node was present, and
+the format selector (`bestaudio/best`) was not the problem — but
+`--no-warnings` hid the warnings that named the cause, and the
+workers hammered the wall at ~13 jobs/min for 25 minutes.
+
+- yt-dlp warnings stay on for downloads and lookups; WARNING/ERROR
+  lines are logged to the journal on failure, and the first warning
+  is appended to the job error.
+- circuit breaker: 5 consecutive wall-signature youtube failures
+  (format-not-available / only-images / sign-in-to-confirm /
+  player-API 403) pause youtube job claims for 30m, doubling to a
+  4h cap; one half-open probe job is let through after each pause;
+  success resets. queued jobs stay queued, other sources keep
+  flowing. in-memory only — a restart resets it.
+- `GET /api/status` gains `youtube_wall: {open, cooldown_until,
+  wall_streak}` (additive).
+- README: yt-dlp/ejs update cadence and the wall operator notes.
+- `tests/test_youtube_wall.py` (6 tests): wall signature, threshold,
+  half-open single probe, doubling, reset.
+
 ## 1.3.0 — 2026-12-11
 
 batch enqueue of known entries (oz, Dec 11, 2026). submitting a

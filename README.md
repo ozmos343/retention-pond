@@ -6,7 +6,7 @@ tags it properly, fetches lyrics and cover art, and drops a finished mp3
 in a folder. one file, no database, no accounts — one shared passcode
 per instance, operated by staff, not by end users.
 
-this is v1.3.0. it descends from tunes-add 1.1.2, the service that powers
+this is v1.3.1. it descends from tunes-add 1.1.2, the service that powers
 the `/add` page of the tunes player — it started as a verbatim copy
 of that live service, plus the packaging (requirements, systemd unit,
 caddy snippet) it never had, and has grown additively since (delete,
@@ -136,8 +136,23 @@ itself:
   re-exported from a desktop chrome. when youtube downloads start
   failing, stale cookies are the first thing to check.
 - **`yt-dlp` needs updating when youtube changes** — a
-  `venv/bin/pip install -U yt-dlp` + restart, or a fresh image pull
-  once docker ships. youtube breaks old versions regularly.
+  `venv/bin/pip install -U yt-dlp yt-dlp-ejs` + restart, or a fresh
+  image pull once docker ships. youtube breaks old versions
+  regularly; check for a new release roughly monthly and whenever
+  youtube downloads start failing, and bump the pins in
+  `requirements.txt` to match the venv. the box also needs a js
+  runtime (`node` on PATH) for yt-dlp's n-challenge solving.
+- **youtube can wall the box** (player-API 403 for every client,
+  cookies or not — Dec 11, 2026: a 323-job batch all failed
+  "requested format is not available" because only storyboards were
+  offered). yt-dlp warnings naming the cause are logged to the
+  journal and appended to the job error. after 5 consecutive
+  wall-signature failures the service pauses youtube jobs (30m,
+  doubling to 4h; `youtube_wall` in `/api/status`), then lets one
+  probe job through. queued jobs stay queued; other sources keep
+  flowing. if the wall persists, the remaining levers are operator
+  calls: fresh cookies, a po-token provider, a different egress ip,
+  or simply waiting it out — do not bulk-resubmit against it.
 - **restart the service after config changes** (`.env`, `cookies.txt`).
 - **the passcode is shared.** anyone holding it can make the box
   download arbitrary urls and write files. keep it with staff only.
@@ -318,9 +333,10 @@ a library entry: `id` (`yt:<video-id>` / `sc:<track-id>` /
 `GET /api/status` answers:
 
 ```json
-{"version": "1.3.0", "max_workers": 3,
+{"version": "1.3.1", "max_workers": 3,
  "disk": {"total_bytes": 0, "free_bytes": 0, "used_bytes": 0, "music_audio_bytes": 0},
- "queue": {"queued": 0, "downloading": 0, "done": 0, "failed": 0}}
+ "queue": {"queued": 0, "downloading": 0, "done": 0, "failed": 0},
+ "youtube_wall": {"open": false, "cooldown_until": null, "wall_streak": 0}}}
 ```
 
 **one wrinkle, documented so a new client author doesn't trip on it:**
