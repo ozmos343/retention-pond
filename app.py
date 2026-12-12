@@ -22,13 +22,18 @@ import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.4.1"
+VERSION = "1.5.0"
 BASE = os.path.dirname(os.path.abspath(__file__))
 QUEUE_FILE = os.path.join(BASE, "queue.json")
 LIBRARY_FILE = os.path.join(BASE, "library.json")
 HISTORY_FILE = os.path.join(BASE, "history.json")
 LEDGER_FILE = os.path.join(BASE, "ledger.json")
 DELEGATES_FILE = os.path.join(BASE, "delegates.json")
+# tagging correction (1.5.0): persistent lookup cache + retag job
+# records + the approved-catalog ground truth shipped in the repo.
+TAG_CACHE_FILE = os.path.join(BASE, "tag-cache.json")
+RETAG_JOBS_FILE = os.path.join(BASE, "retag-jobs.json")
+CATALOG_FILE = os.path.join(BASE, "catalog_artists.json")
 # delegate artifact staging (1.4.0): uploads land here, outside the
 # audio dir, and only move into the library at complete-time after
 # sha256 + ffprobe verification. see the delegate section below.
@@ -131,7 +136,7 @@ if _seed_dirs.strip():
     SEED_DIRS = [d.strip() for d in _seed_dirs.split(",") if d.strip()]
 
 COOKIE_NAME = "tunes-add-session"
-MB_UA = "tunes-add/1.0 (oz)"
+MB_UA = "retention-pond/1.5.0 (https://tunes.casuconsulto.click; oz)"
 
 # ---------------------------------------------------------------- state
 state_lock = threading.Lock()
@@ -517,13 +522,86 @@ def clean_title(t):
     return t
 
 
-def split_artist_title(title, uploader):
-    """Best-effort 'Artist - Title' split; fall back to uploader as artist."""
+# uploader/channel aliases (1.5.0): channel names that are not the
+# artist name. discovered from live library groups Dec 11, 2026
+# (itsRucka filing 322 incoming rucka tracks, kevingatesTV split
+# from Kevin Gates). keys are _norm_artist form. the backfill
+# dry-run reports alias candidates it finds beyond this map;
+# additions land here by hand, never auto-learned.
+ARTIST_ALIASES = {
+    "itsrucka": "Rucka Rucka Ali",
+    "kevingatestv": "Kevin Gates",
+}
+
+
+def canonical_artist(name):
+    """Alias-map canonical form of an artist/channel name, else the
+    name itself trimmed."""
+    name = (name or "").strip()
+    return ARTIST_ALIASES.get(_norm_artist(name), name)
+
+
+def _artist_side_matches(side, uploader):
+    """Does one side of a 'x - y' title name the uploader (or its
+    canonical alias)? That side is the artist, whichever side it
+    sits on -- 'song - artist' titles are as common as the reverse
+    and assuming left-is-artist swapped every Mr. CL track."""
+    if not side or not uploader:
+        return False
+    return (artist_matches(uploader, side)
+            or artist_matches(canonical_artist(uploader), side)
+            or artist_matches(side, canonical_artist(uploader)))
+
+
+def _strip_artist_affixes(title, artist):
+    """Deterministic title cleanup given a known artist: strip a
+    leading 'artist - ' / trailing ' - artist' / ' ~ artist'
+    (rucka titles carry '~ Rucka Rucka Ali'), then clean_title.
+    This is normalization, not retitling -- supplied/manual titles
+    keep their identity through it."""
     t = clean_title(title)
+    a = (artist or "").strip()
+    if a:
+        t = re.sub(r"^" + re.escape(a) + r"\s*[-–—~:]\s*", "", t,
+                   flags=re.IGNORECASE)
+        t = re.sub(r"\s*[-–—~]\s*" + re.escape(a) + r"\s*$", "", t,
+                   flags=re.IGNORECASE)
+        # alias spelling of the same artist as affix
+        for alias, canon in ARTIST_ALIASES.items():
+            if _norm_artist(canon) == _norm_artist(a):
+                t = re.sub(r"\s*[-–—~]\s*" + re.escape(alias) + r"\s*$",
+                           "", t, flags=re.IGNORECASE)
+    return clean_title(t.strip(" -–—~")) or clean_title(title)
+
+
+def split_artist_title(title, uploader):
+    """Best-effort artist/title split (1.5.0 direction-aware).
+
+    'artist - title' and 'title - artist' both occur; when one
+    side names the uploader (or its canonical alias) that side is
+    the artist. A trailing '~ artist' suffix is stripped the same
+    way. A purely numeric left side ('2013 - ...') is not an
+    artist. With no evidence either way, left-is-artist remains
+    the guess and the correction layer flags it for review when
+    nothing stronger confirms it. Fall back to the (canonicalized)
+    uploader as artist."""
+    t = clean_title(title)
+    up = (uploader or "").strip()
     if " - " in t:
-        artist, rest = t.split(" - ", 1)
-        return artist.strip(), clean_title(rest)
-    return (uploader or "").strip(), t
+        left, right = [x.strip() for x in t.split(" - ", 1)]
+        if _artist_side_matches(right, up) and \
+                not _artist_side_matches(left, up):
+            return canonical_artist(up), clean_title(left)
+        if _artist_side_matches(left, up):
+            return canonical_artist(up), clean_title(right)
+        if re.fullmatch(r"\d+", left):
+            return canonical_artist(up), t
+        return canonical_artist(left), clean_title(right)
+    if up:
+        stripped = _strip_artist_affixes(t, canonical_artist(up))
+        if stripped != t:
+            return canonical_artist(up), stripped
+    return canonical_artist(up), t
 
 
 def _normalize_playlist_url(url):
@@ -807,6 +885,33 @@ def authed(handler):
 
 
 # ---------------------------------------------------------------- tagging
+# correction precedence (1.5.0, oz Dec 11 2026), per field:
+#   manual (manual_fields, oz edited it) > supplied (batch/single
+#   artist, batch title, album; approved-catalog ground truth
+#   counts as supplied) > acoustid fingerprint > musicbrainz text
+#   search > heuristic split > uploader fallback.
+# it runs ONCE, immediately after download in the tagging stage,
+# and after that only on manual trigger (POST /api/retag). there
+# is deliberately no periodic retag path anywhere in this file.
+# below threshold: keep the best existing tags and flag the entry
+# tag_review instead of silently mistagging. musicbrainz/acoustid
+# coverage is thin for parody/nerdcore -- no match is expected,
+# falls through to supplied/heuristic, never an error, and a
+# network failure in correction never fails a download.
+ACOUSTID_MIN_SCORE = 0.7        # accept fingerprint fill/canonicalize
+ACOUSTID_OVERRIDE_SCORE = 0.85  # replace a differing artist/title
+MB_MIN_SCORE = 75               # accept text fill (album/date/ids)
+MB_TITLE_SCORE = 85             # replace title from text search
+MB_OVERRIDE_SCORE = 90          # unswap/replace artist from text
+MB_TIMEOUT = 8                  # bounded: correction never stalls
+ACOUSTID_TIMEOUT = 10           # a download or the drain
+FPCALC_TIMEOUT = 30
+TAG_CACHE_NEGATIVE_TTL = 7 * 86400
+COVER_MARKER_RE = re.compile(
+    r"\(\s*cover\s*\)|\[\s*cover\s*\]|\bcover\s+(?:version|song)\b",
+    re.IGNORECASE)
+
+
 def _norm_artist(s):
     s = (s or "").lower().strip()
     s = re.sub(r"^the\s+", "", s)
@@ -858,79 +963,161 @@ def title_matches(native, candidate, artist=""):
     return difflib.SequenceMatcher(None, n, c).ratio() >= 0.55
 
 
-def mb_search(artist, title):
-    """MusicBrainz recording search; first score >= 75 hit whose artist
-    matches AND whose title resembles the native title. The query uses
-    quoted phrases of the cleaned title: an unquoted title lets Lucene
-    special chars (-, parens) corrupt the query (Dec 9, 2026: the '-'
-    in 'Smote - Bluebird' read as NOT Bluebird, so MB returned an
-    unrelated Smote track at score 100)."""
-    if not artist or not title:
-        return None
+# ---- lookup cache (persistent; positive forever, negative 7d) ----
+_tag_cache = None
+_tag_cache_lock = threading.Lock()
+
+
+def _load_tag_cache():
+    global _tag_cache
+    if _tag_cache is None:
+        _tag_cache = load_json(TAG_CACHE_FILE, {})
+        if not isinstance(_tag_cache, dict):
+            _tag_cache = {}
+        _tag_cache.setdefault("mb", {})
+        _tag_cache.setdefault("acoustid", {})
+    return _tag_cache
+
+
+def _cache_get(kind, key):
+    """(hit, value): hit True means answer from cache (value may
+    be None = cached no-match, within its ttl)."""
+    with _tag_cache_lock:
+        ent = _load_tag_cache()[kind].get(key)
+    if not ent:
+        return False, None
+    if ent.get("value") is None and \
+            time.time() - ent.get("ts", 0) > TAG_CACHE_NEGATIVE_TTL:
+        return False, None
+    return True, ent.get("value")
+
+
+def _cache_put(kind, key, value):
+    with _tag_cache_lock:
+        cache = _load_tag_cache()
+        cache[kind][key] = {"ts": time.time(), "value": value}
+        try:
+            save_json(TAG_CACHE_FILE, cache)
+        except Exception:
+            pass    # cache is an optimization, never load-bearing
+
+
+def _pace_mb():
+    """musicbrainz 1 req/s, held across the request by the caller
+    via _mb_lock: concurrent corrections serialize here instead
+    of bursting. at drain pace (~40s/track) inline is fine."""
     global _mb_last
-    with _mb_lock:
-        wait = 1.0 - (time.time() - _mb_last)
-        if wait > 0:
-            time.sleep(wait)
-        _mb_last = time.time()
+    wait = 1.05 - (time.time() - _mb_last)
+    if wait > 0:
+        time.sleep(wait)
+    _mb_last = time.time()
+
+
+def _mb_query(artist, title):
     q = ('artist:"%s" AND recording:"%s"'
          % (artist.replace("\\", "\\\\").replace('"', '\\"'),
-            _clean_title(artist, title).replace("\\", "\\\\").replace('"', '\\"')))
+            _clean_title(artist, title).replace("\\", "\\\\")
+            .replace('"', '\\"')))
     url = ("https://musicbrainz.org/ws/2/recording/?query="
            + urllib.parse.quote(q) + "&fmt=json&limit=5")
     req = urllib.request.Request(url, headers={"User-Agent": MB_UA})
-    try:
-        with urllib.request.urlopen(req, timeout=15) as r:
-            data = json.load(r)
-    except urllib.error.HTTPError as e:
-        # MusicBrainz 503s transiently under load; one retry, then give up.
-        if e.code != 503:
-            return None
-        time.sleep(1.5)
+    for attempt in (0, 1):
         try:
-            with urllib.request.urlopen(req, timeout=15) as r:
-                data = json.load(r)
+            with urllib.request.urlopen(req, timeout=MB_TIMEOUT) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code != 503 or attempt:
+                return None
+            time.sleep(1.5)     # transient under load; one retry
         except Exception:
             return None
-    except Exception:
-        return None
-    # top hit is often a cover: scan the first few for a recording whose
-    # artist actually matches AND whose title resembles the native one;
-    # threshold 75, not 90 (the real recording often scores ~77 while
-    # covers score 100 — their titles literally contain the artist name).
-    for rec in (data.get("recordings") or []):
-        if rec.get("score", 0) < 75:
-            continue
-        artist_name = None
-        ac = rec.get("artist-credit") or []
-        if ac:
-            artist_name = ac[0].get("artist", {}).get("name")
-        if not artist_matches(artist, artist_name):
-            continue
-        if not title_matches(title, rec.get("title"), artist):
-            continue
-        album, date = None, None
-        rels = rec.get("releases") or []
-        if rels:
-            album = rels[0].get("title")
-            date = rels[0].get("date")
-        return {"artist": artist_name, "title": rec.get("title"),
-                "album": album, "date": date}
     return None
 
 
-def acoustid_lookup(mp3_path, expected_artist=None):
-    """fpcalc + AcoustID; top recording score >= 0.7 -> MusicBrainz tags."""
-    if not ACOUSTID_KEY:
+def mb_search(artist, title, duration=None):
+    """MusicBrainz recording search, confidence-gated + cached.
+
+    Returns {artist, title, album, date, score, mb_recording_id,
+    mb_release_id} for the first hit at/above MB_MIN_SCORE whose
+    artist matches the queried artist AND whose title resembles
+    the native title AND whose length (when both known) is within
+    max(15s, 12%) of the track -- or None. The caller decides
+    what a given score may overwrite (fill vs title vs unswap);
+    this function only vouches the match is real. Quoted-phrase
+    query: unquoted, Lucene reads '-' as NOT (Dec 9, 2026)."""
+    if not artist or not title:
+        return None
+    key = "%s|%s|%s" % (_norm_artist(artist),
+                        _norm_title(artist, title),
+                        int(duration // 5) if duration else "")
+    hit, value = _cache_get("mb", key)
+    if hit:
+        return value
+    with _mb_lock:
+        _pace_mb()
+        data = _mb_query(artist, title)
+    result = None
+    if data:
+        for rec in (data.get("recordings") or []):
+            score = rec.get("score", 0)
+            if score < MB_MIN_SCORE:
+                continue
+            ac = rec.get("artist-credit") or []
+            artist_name = ac[0].get("artist", {}).get("name") if ac \
+                else None
+            if not artist_matches(artist, artist_name):
+                continue
+            if not title_matches(title, rec.get("title"), artist):
+                continue
+            length = rec.get("length")
+            if length and duration:
+                if abs(length / 1000.0 - duration) > \
+                        max(15.0, 0.12 * duration):
+                    continue
+            album = date = release_id = None
+            rels = rec.get("releases") or []
+            if rels:
+                album = rels[0].get("title")
+                date = rels[0].get("date")
+                release_id = rels[0].get("id")
+            result = {"artist": artist_name, "title": rec.get("title"),
+                      "album": album, "date": date, "score": score,
+                      "mb_recording_id": rec.get("id"),
+                      "mb_release_id": release_id}
+            break
+    _cache_put("mb", key, result)
+    return result
+
+
+def acoustid_lookup(mp3_path):
+    """fpcalc + AcoustID, cached by fingerprint hash.
+
+    Returns {artist, title, album, date, score, acoustid_id,
+    mb_recording_id, mb_release_id} for the best recording at/
+    above ACOUSTID_MIN_SCORE, or None. No expected-artist guard
+    here anymore (1.5.0): a fingerprint identifies the actual
+    recording, so a cover performance matches the cover artist,
+    not the original -- the old guard rejected exactly the
+    corrections fingerprinting exists to make. The cover guard
+    lives in correct_tags, where context (supplied artist, cover
+    marker) is known. Disabled-but-wired when ACOUSTID_KEY is
+    unset or fpcalc is missing: returns None, caller falls
+    through."""
+    if not ACOUSTID_KEY or not mp3_path:
         return None
     try:
-        p = run(["fpcalc", "-json", mp3_path], timeout=60)
+        p = run(["fpcalc", "-json", mp3_path], timeout=FPCALC_TIMEOUT)
         fp = json.loads(p.stdout)
-        duration, fingerprint = fp.get("duration"), fp.get("fingerprint")
+        duration, fingerprint = fp.get("duration"), \
+            fp.get("fingerprint")
         if not duration or not fingerprint:
             return None
     except Exception:
         return None
+    key = hashlib.sha256(fingerprint.encode()).hexdigest()
+    hit, value = _cache_get("acoustid", key)
+    if hit:
+        return value
     body = urllib.parse.urlencode({
         "client": ACOUSTID_KEY, "meta": "recordings+releases",
         "duration": int(duration), "fingerprint": fingerprint,
@@ -939,33 +1126,261 @@ def acoustid_lookup(mp3_path, expected_artist=None):
         "https://api.acoustid.org/v2/lookup", data=body,
         headers={"User-Agent": MB_UA,
                  "Content-Type": "application/x-www-form-urlencoded"})
+    result = None
     try:
-        with urllib.request.urlopen(req, timeout=20) as r:
+        with urllib.request.urlopen(req,
+                                    timeout=ACOUSTID_TIMEOUT) as r:
             data = json.load(r)
     except Exception:
-        return None
-    results = data.get("results") or []
-    best = None
-    for res in results:
-        if res.get("score", 0) >= 0.7:
-            recs = res.get("recordings") or []
-            if recs:
-                best = recs[0]
-                break
-    if not best:
-        return None
-    artists = best.get("artists") or []
-    artist = artists[0].get("name") if artists else None
-    # reject a fingerprint match on a cover by another artist
-    if expected_artist and not artist_matches(expected_artist, artist):
-        return None
-    album, date = None, None
-    rels = best.get("releases") or []
-    if rels:
-        album = rels[0].get("title")
-        date = rels[0].get("date")
-    return {"artist": artist, "title": best.get("title"),
-            "album": album, "date": date}
+        data = None
+    if data:
+        best = None
+        for res in (data.get("results") or []):
+            if res.get("score", 0) >= ACOUSTID_MIN_SCORE and \
+                    res.get("recordings"):
+                if best is None or res["score"] > best[0]["score"]:
+                    best = (res, res["recordings"][0])
+        if best:
+            res, rec = best
+            artists = rec.get("artists") or []
+            album = date = release_id = None
+            rels = rec.get("releases") or []
+            if rels:
+                album = rels[0].get("title")
+                date = rels[0].get("date")
+                release_id = rels[0].get("id")
+            result = {
+                "artist": artists[0].get("name") if artists else None,
+                "title": rec.get("title"), "album": album,
+                "date": date, "score": res.get("score"),
+                "acoustid_id": res.get("id"),
+                "mb_recording_id": rec.get("id"),
+                "mb_release_id": release_id}
+    _cache_put("acoustid", key, result)
+    return result
+
+
+# ---- approved-catalog ground truth --------------------------------
+_catalog = None
+
+
+def catalog_entry(source, origin_id):
+    """Supplied metadata from an oz-approved catalog entry list
+    (catalog_artists.json), or None. Counts as supplied in the
+    precedence: it is how in-flight drain jobs enqueued before
+    the artist field existed still land correctly tagged."""
+    global _catalog
+    if _catalog is None:
+        data = load_json(CATALOG_FILE, {})
+        _catalog = data.get("entries") or {} \
+            if isinstance(data, dict) else {}
+    ent = _catalog.get(origin_id or "")
+    if ent and ent.get("source", source) == source:
+        return ent
+    return None
+
+
+def correct_tags(*, source, origin_id, raw_title, uploader,
+                 native_artist, native_title, native_album="",
+                 native_date="", native_genre="", supplied=None,
+                 manual=None, mp3_path=None, duration=None,
+                 force=False, allow_network=True):
+    """The correction pass. Pure decision logic over lookups.
+
+    supplied: {artist?, title?, album?} authoritative metadata
+    (batch/single/catalog). Locks: artist locks artist; album
+    locks album; title locks title identity (deterministic
+    cleanup only -- affix/suffix stripping). Correction may still
+    fill non-locked fields and ids (mb/acoustid) under a lock.
+    manual: {field: value} oz-edited fields; never overwritten
+    unless force. force also lifts supplied locks (manual retag
+    with force:true is oz explicitly asking automation to redo
+    it; manual values still win when force is off).
+
+    Cover guard: a '(cover)' marker means the named original
+    artist is NOT the performer. Text search is blocked from
+    confirming that artist (it would, authoritatively and
+    wrongly -- 'Cee lo - fuck you (cover)' is a gmcfosho track);
+    fingerprint may still identify the actual performer, but a
+    fingerprint hit naming the original artist on a cover-marked
+    track is rejected as suspect. With supplied/manual artist,
+    the guard is moot: the lock already decided.
+
+    Returns tags dict + audit fields: tag_source (source of the
+    artist decision), tag_confidence, tag_review (reason or
+    None), mb_recording_id, acoustid_id, category (backfill
+    classification), proposed (field -> new value vs native)."""
+    supplied = supplied or {}
+    manual = manual or {}
+    cat = catalog_entry(source, origin_id)
+    if cat:
+        supplied = dict(supplied)
+        supplied.setdefault("artist", cat.get("artist"))
+        supplied.setdefault("title", cat.get("title"))
+        supplied["_catalog"] = True
+    locks = {}
+    if not force:
+        for field in ("artist", "title", "album"):
+            if supplied.get(field):
+                locks[field] = supplied[field]
+    # heuristic baseline (direction-aware split of the raw title)
+    h_artist, h_title = split_artist_title(raw_title or native_title,
+                                           uploader)
+    artist = native_artist or h_artist
+    title = native_title or h_title
+    album = native_album or ""
+    date = native_date or ""
+    genre = native_genre or ""
+    cover = bool(COVER_MARKER_RE.search(raw_title or ""))
+    review = None
+    mb_id = acoustid_id = None
+    source_of = {"artist": "heuristic" if h_artist else "uploader",
+                 "title": "heuristic", "album": "native"}
+    confidence = 0.5
+
+    # fingerprint (actual recording identity)
+    fp = acoustid_lookup(mp3_path) if (allow_network and mp3_path) \
+        else None
+    if fp and cover and fp.get("artist"):
+        # cover-marked but fingerprint names the artist the raw
+        # title names before the dash: suspect (original recording
+        # or a wrong acoustid association), do not let it decide.
+        left = (raw_title or "").split(" - ", 1)[0]
+        if artist_matches(left, fp["artist"]) and \
+                not artist_matches(locks.get("artist", ""),
+                                   fp["artist"]):
+            fp = None
+            review = "cover-marker fingerprint named original artist"
+    if fp:
+        acoustid_id = fp.get("acoustid_id")
+        mb_id = fp.get("mb_recording_id")
+        strong = fp.get("score", 0) >= ACOUSTID_OVERRIDE_SCORE
+        if fp.get("artist") and "artist" not in locks and \
+                (strong or artist_matches(artist, fp["artist"])):
+            if not artist_matches(artist, fp["artist"]):
+                source_of["artist"] = "fingerprint"
+            else:
+                source_of["artist"] = "fingerprint"
+            artist = fp["artist"]
+            confidence = max(confidence, fp.get("score", 0))
+        if fp.get("title") and "title" not in locks and \
+                (strong or title_matches(title, fp["title"], artist)):
+            title = fp["title"]
+            source_of["title"] = "fingerprint"
+        if fp.get("album") and "album" not in locks and not album:
+            album = fp["album"]
+            source_of["album"] = "fingerprint"
+        if fp.get("date") and not date:
+            date = fp["date"]
+
+    # musicbrainz text search (both orientations of a dash title:
+    # a strong match for the swapped orientation is the unswap
+    # evidence the heuristic alone cannot produce)
+    need_text = allow_network and (
+        "artist" not in locks or not album or not mb_id)
+    if need_text and not (cover and "artist" not in locks):
+        candidates = [(artist, title)]
+        raw = clean_title(raw_title or "")
+        if " - " in raw:
+            left, right = [x.strip() for x in raw.split(" - ", 1)]
+            if _norm_artist(right) != _norm_artist(artist):
+                candidates.append((right, left))
+        for cand_artist, cand_title in candidates:
+            mb = mb_search(cand_artist, cand_title, duration)
+            if not mb:
+                continue
+            swapped = _norm_artist(cand_artist) != _norm_artist(artist)
+            if swapped and mb["score"] < MB_OVERRIDE_SCORE:
+                continue
+            if "artist" not in locks and mb.get("artist") and \
+                    (not swapped or mb["score"] >= MB_OVERRIDE_SCORE):
+                if swapped or not artist_matches(artist, mb["artist"]):
+                    source_of["artist"] = "musicbrainz-search"
+                    confidence = max(confidence, mb["score"] / 100.0)
+                artist = mb["artist"]
+            if "title" not in locks and mb.get("title") and \
+                    mb["score"] >= MB_TITLE_SCORE:
+                title = mb["title"]
+                source_of["title"] = "musicbrainz-search"
+            if "album" not in locks and not album and mb.get("album"):
+                album = mb["album"]
+                source_of["album"] = "musicbrainz-search"
+            if not date and mb.get("date"):
+                date = mb["date"]
+            mb_id = mb_id or mb.get("mb_recording_id")
+            break
+    elif cover and "artist" not in locks and not fp:
+        review = review or "cover marker, no supplied/fingerprint artist"
+
+    # supplied locks win over everything automated
+    if locks.get("artist"):
+        artist = locks["artist"]
+        source_of["artist"] = "supplied-catalog" \
+            if supplied.get("_catalog") else "supplied"
+        confidence = 1.0
+    if locks.get("title"):
+        title = _strip_artist_affixes(locks["title"], artist)
+        source_of["title"] = source_of["artist"] \
+            if supplied.get("_catalog") else "supplied"
+    else:
+        title = _strip_artist_affixes(title, artist)
+    if locks.get("album"):
+        album = locks["album"]
+        source_of["album"] = "supplied"
+    artist = canonical_artist(artist)
+    if source_of["artist"] in ("heuristic", "uploader"):
+        if not artist or re.fullmatch(r"\d+", artist or ""):
+            review = review or "garbage/empty artist candidate"
+        elif " - " in clean_title(raw_title or "") and uploader and \
+                not _artist_side_matches(
+                    clean_title(raw_title).split(" - ", 1)[0], uploader) \
+                and not _artist_side_matches(
+                    clean_title(raw_title).split(" - ", 1)[1], uploader):
+            review = review or "dash title, neither side is uploader"
+
+    tags = {"artist": artist, "title": title, "album": album,
+            "date": date, "genre": genre}
+    # manual fields above all (unless force, handled by caller
+    # passing manual={} or force lifting here)
+    if manual and not force:
+        for field, value in manual.items():
+            if field in tags:
+                tags[field] = value
+        source_of["artist"] = "manual" \
+            if "artist" in manual else source_of["artist"]
+        if "artist" in manual:
+            confidence = 1.0
+    proposed = {}
+    for field, native in (("artist", native_artist),
+                          ("title", native_title),
+                          ("album", native_album)):
+        if tags[field] != (native or ""):
+            proposed[field] = tags[field]
+    if supplied.get("_catalog") and proposed:
+        category = "supplied-catalog"
+    elif proposed.get("artist") and \
+            canonical_artist(native_artist) == tags["artist"] and \
+            native_artist != tags["artist"]:
+        category = "alias"
+    elif source_of["artist"] == "fingerprint" and proposed:
+        category = "fingerprint"
+    elif source_of["artist"] == "musicbrainz-search" and proposed:
+        category = "text-match"
+    elif proposed.get("artist") and h_artist and \
+            _norm_artist(h_artist) != _norm_artist(native_artist):
+        category = "unswap"
+    elif proposed:
+        category = "heuristic"
+    elif review:
+        category = "flagged-review"
+    else:
+        category = "unchanged"
+    return {"tags": tags, "tag_source": source_of["artist"],
+            "tag_sources": source_of, "tag_confidence": confidence,
+            "tag_review": review, "mb_recording_id": mb_id,
+            "acoustid_id": acoustid_id, "category": category,
+            "proposed": proposed,
+            "supplied_artist": supplied.get("artist") or None}
 
 
 # ---------------------------------------------------------------- worker
@@ -1492,6 +1907,10 @@ def claim_jobs(delegate_id, max_jobs, now=None):
                 "url": j.get("origin_url") or
                        _default_origin_url(source, j.get("origin_id")),
                 "album": j.get("album", ""),
+                # supplied artist (1.5.0), additive: old delegates
+                # ignore unknown lease keys; master correction at
+                # registration is authoritative either way.
+                "artist": j.get("supplied_artist", ""),
                 "attempt": int(j.get("attempt") or 0) + 1,
             })
         name = delegate.get("name")
@@ -1657,6 +2076,8 @@ def process_job(job):
         os.makedirs(tmpdir, exist_ok=True)
         lyrics_plain = ""
         lyrics_synced = ""
+        raw_title = job.get("title") or ""
+        uploader = ""
         if source == "suno":
             # Suno: public clip API + no-credit decrypt route
             # (bulk-download.mjs, ported to pycryptodome)
@@ -1665,6 +2086,7 @@ def process_job(job):
             md = clip.get("metadata") or {}
             artist = clip.get("display_name") or clip.get("handle") or ""
             title = clip.get("title") or ""
+            raw_title, uploader = title, artist
             album = job.get("album") or ""
             date = (clip.get("created_at") or "")[:4]
             genre = (md.get("tags") or "").strip()
@@ -1764,6 +2186,8 @@ def process_job(job):
                 raise RuntimeError("no audio file downloaded")
 
             # 2. native metadata
+            raw_title = info.get("title", "") or raw_title
+            uploader = info.get("uploader", "") or ""
             if source == "youtube":
                 artist, title = split_artist_title(info.get("title", ""),
                                                    info.get("uploader", ""))
@@ -1802,36 +2226,54 @@ def process_job(job):
             cover_url, jpg_path = fetch_cover(thumb, subdir, stem, tmpdir,
                                               source)
 
-        # 5. tagging: native -> fingerprint (if key) -> MB search
-        # a cancel that landed during download/ffmpeg aborts here,
-        # before any tagging work or library write.
+        # 5. tagging: the correction pass (1.5.0), once, right
+        # after download. manual > supplied > fingerprint > MB
+        # text > heuristic > uploader; see correct_tags. a cancel
+        # that landed during download/ffmpeg aborts here, before
+        # any tagging work or library write.
         _check_cancelled(job_id)
         set_job(job_id, status="tagging")
-        tag_source = "native"
-        tags = {"artist": artist, "title": title, "album": album,
-                "date": date, "genre": genre}
-        fp = acoustid_lookup(mp3_path, artist) if ACOUSTID_KEY else None
-        if fp and (fp.get("artist") or fp.get("title")):
-            tag_source = "fingerprint"
-            for k in ("artist", "title", "album", "date"):
-                if fp.get(k):
-                    tags[k] = fp[k]
-        else:
-            mb = mb_search(artist, title)
-            if mb and (mb.get("artist") or mb.get("title")):
-                tag_source = "musicbrainz-search"
-                for k in ("artist", "title", "album", "date"):
-                    if mb.get(k):
-                        tags[k] = mb[k]
-        set_job(job_id, tag_source=tag_source)
-
-        # duration first: the LRCLIB lookup uses it
         duration = None
         try:
             from mutagen.mp3 import MP3
             duration = int(MP3(mp3_path).info.length)
         except Exception:
             duration = info.get("duration")
+        correction = correct_tags(
+            source=source, origin_id=origin_id, raw_title=raw_title,
+            uploader=uploader, native_artist=artist,
+            native_title=title, native_album=album, native_date=date,
+            native_genre=genre,
+            supplied={"artist": job.get("supplied_artist"),
+                      "title": job.get("supplied_title"),
+                      "album": job.get("supplied_album") or album},
+            mp3_path=mp3_path, duration=duration)
+        tags = correction["tags"]
+        tag_source = correction["tag_source"]
+        set_job(job_id, tag_source=tag_source)
+        # filename follows corrected tags (best-effort rename;
+        # library entry is authoritative if rename is blocked)
+        new_stem = sanitize("%s - %s [%s]" % (
+            tags["artist"] or "Unknown Artist",
+            tags["title"] or origin_id, origin_id))
+        if new_stem != stem:
+            new_mp3 = os.path.join(subdir, new_stem + ".mp3")
+            if not os.path.exists(new_mp3):
+                try:
+                    os.replace(mp3_path, new_mp3)
+                    mp3_path = new_mp3
+                    if jpg_path and os.path.exists(jpg_path):
+                        new_jpg = os.path.join(subdir,
+                                               new_stem + ".jpg")
+                        os.replace(jpg_path, new_jpg)
+                        jpg_path = new_jpg
+                        if cover_url:
+                            cover_url = cover_url.rsplit("/", 1)[0] \
+                                + "/" + urllib.parse.quote(
+                                    new_stem + ".jpg")
+                    stem = new_stem
+                except OSError:
+                    pass
 
         # lyrics: Suno lyrics come from Suno metadata; yt/sc via LRCLIB
         # (YouTube auto-captions as a best-effort fallback)
@@ -1894,6 +2336,17 @@ def process_job(job):
             "source": source,
             "lyrics": lyrics_plain,
             "synced_lyrics": lyrics_synced,
+            # tagging audit (1.5.0): how these tags were decided,
+            # re-runnable and reviewable, never silently mistagged
+            "tag_source": tag_source,
+            "tag_confidence": correction["tag_confidence"],
+            "tag_review": correction["tag_review"],
+            "mb_recording_id": correction["mb_recording_id"],
+            "acoustid_id": correction["acoustid_id"],
+            "supplied_artist": correction["supplied_artist"],
+            "manual_fields": [],
+            "year": int(tags["date"][:4]) if (tags.get("date") or "")[:4].isdigit() else None,
+            "track_number": None,
         }
         # last gate: a cancel that landed during tagging must not
         # leave a finished entry behind.
@@ -2028,7 +2481,12 @@ def _default_origin_url(source, origin_id):
 
 def _validate_batch_entries(data):
     """Validate a batch-enqueue body {source, entries: [{id, title,
-    url, album?}]} (1.3.0) into (source, entries, error). Exactly
+    url, album?, artist?}]} (1.3.0; artist 1.5.0) into
+    (source, entries, error). A supplied per-entry artist is
+    authoritative metadata: it locks the artist field against
+    every inference in the correction layer (see correct_tags);
+    batch title likewise locks title identity, album locks
+    album. Exactly
     one of entries / error is set; on error the caller queues
     nothing and answers 400 with the error string.
 
@@ -2064,7 +2522,7 @@ def _validate_batch_entries(data):
                 "entries[%d].id must be a non-empty string" % i)
         origin_id = origin_id.strip()
         entry = {"id": origin_id}
-        for field in ("title", "url", "album"):
+        for field in ("title", "url", "album", "artist"):
             value = e.get(field)
             if value is None:
                 value = ""
@@ -2157,6 +2615,71 @@ def _plan_enqueue(entries, source, present_keys, active_keys, seed_ids,
               "truncated": truncated,
               "skipped_deleted": skipped_deleted}
     return to_queue, counts
+
+
+
+def _write_id3(mp3_path, fields):
+    """Write ID3 frames for the given tag fields (1.5.0).
+    fields keys: artist/title/album/year/track_number/lyrics;
+    empty/None clears album/year/track_number/lyrics frames.
+    Raises on failure -- callers decide atomicity. mutagen is a
+    hard dependency on the master (requirements.txt)."""
+    from mutagen.easyid3 import EasyID3
+    from mutagen.id3 import ID3, USLT
+    try:
+        audio = EasyID3(mp3_path)
+    except Exception:
+        audio = EasyID3()
+        audio.save(mp3_path)
+        audio = EasyID3(mp3_path)
+    for key in ("artist", "title", "album"):
+        if key in fields:
+            if fields[key]:
+                audio[key] = fields[key]
+            elif key in audio:
+                del audio[key]
+    if "year" in fields:
+        if fields["year"]:
+            audio["date"] = str(fields["year"])
+        elif "date" in audio:
+            del audio["date"]
+    if "track_number" in fields:
+        if fields["track_number"]:
+            audio["tracknumber"] = str(fields["track_number"])
+        elif "tracknumber" in audio:
+            del audio["tracknumber"]
+    audio.save()
+    if "lyrics" in fields:
+        id3 = ID3(mp3_path)
+        id3.delall("USLT")
+        if fields["lyrics"]:
+            id3.add(USLT(encoding=3, lang="eng", desc="",
+                         text=fields["lyrics"]))
+        id3.save()
+
+
+def _read_id3(mp3_path):
+    """Read back the editable ID3 fields; {} when unreadable.
+    Used for write-verify in /api/tags and dry-run divergence
+    reporting."""
+    try:
+        from mutagen.easyid3 import EasyID3
+        from mutagen.id3 import ID3
+        audio = EasyID3(mp3_path)
+        out = {}
+        for key in ("artist", "title", "album"):
+            vals = audio.get(key) or []
+            out[key] = vals[0] if vals else ""
+        date = (audio.get("date") or [""])[0]
+        out["year"] = int(date[:4]) if date[:4].isdigit() else None
+        track = (audio.get("tracknumber") or [""])[0]
+        out["track_number"] = int(track.split("/")[0]) \
+            if track.split("/")[0].isdigit() else None
+        uslt = ID3(mp3_path).getall("USLT")
+        out["lyrics"] = str(uslt[0].text) if uslt else ""
+        return out
+    except Exception:
+        return {}
 
 
 # ---------------------------------------------------------------- HTTP
@@ -2821,6 +3344,24 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(422, {"error": "cover sha256 mismatch"})
         source = job["source"]
         origin_id = job["origin_id"]
+        # correction at registration (1.5.0): delegate metadata is
+        # native input, never authority -- supplied/catalog locks
+        # and the correction precedence decide final tags
+        # master-side, so an old delegate build cannot mistag.
+        # network bounded inside correct_tags; failure falls
+        # through to best available tags, never blocks complete.
+        correction = correct_tags(
+            source=source, origin_id=origin_id,
+            raw_title=job.get("title") or title,
+            uploader=artist, native_artist=artist,
+            native_title=title, native_album=album,
+            supplied={"artist": job.get("supplied_artist"),
+                      "title": job.get("supplied_title"),
+                      "album": job.get("supplied_album")},
+            mp3_path=staged_path, duration=duration)
+        artist = correction["tags"]["artist"] or artist
+        title = correction["tags"]["title"] or title
+        album = correction["tags"]["album"] or album
         subdir = {"youtube": YT_DIR, "soundcloud": SC_DIR,
                   "suno": SUNO_DIR}[source]
         stem = sanitize("%s - %s [%s]" % (artist or "Unknown Artist",
@@ -2893,6 +3434,15 @@ class Handler(BaseHTTPRequestHandler):
                               "suno": "/suno-added/"}[source]
                     cover_url = AUDIO_HOST + prefix + \
                         urllib.parse.quote(os.path.basename(jpg_path))
+                # master-side ID3 rewrite with corrected tags:
+                # delegate artifact tags are superseded here.
+                try:
+                    _write_id3(mp3_path, {
+                        "artist": artist, "title": title,
+                        "album": album, "lyrics": lyrics})
+                except Exception as e:
+                    print("delegate complete: id3 rewrite failed "
+                          "for %s: %r" % (lib_id, e), flush=True)
                 entry = {
                     "id": lib_id, "title": title, "artist": artist,
                     "album": album, "duration": duration,
@@ -2906,6 +3456,17 @@ class Handler(BaseHTTPRequestHandler):
                         _default_origin_url(source, origin_id),
                     "source": source, "lyrics": lyrics,
                     "synced_lyrics": synced,
+                    "tag_source": correction["tag_source"],
+                    "tag_confidence": correction["tag_confidence"],
+                    "tag_review": correction["tag_review"],
+                    "mb_recording_id": correction["mb_recording_id"],
+                    "acoustid_id": correction["acoustid_id"],
+                    "supplied_artist": correction["supplied_artist"],
+                    "manual_fields": [],
+                    "year": int(correction["tags"]["date"][:4])
+                            if (correction["tags"].get("date")
+                                or "")[:4].isdigit() else None,
+                    "track_number": None,
                 }
                 library.append(entry)
                 _ledger_record_present_locked(entry)
@@ -3111,6 +3672,12 @@ class Handler(BaseHTTPRequestHandler):
         source = data.get("source", "youtube")
         origin_id = data.get("id")
         title = data.get("title", "")
+        single_artist = data.get("artist") or ""
+        single_album = data.get("album") or ""
+        if not isinstance(single_artist, str) or \
+                not isinstance(single_album, str):
+            return self._json(400, {"error":
+                                    "artist/album must be strings"})
         origin_url = data.get("url") or data.get("origin_url") or ""
         playlist_url = data.get("playlist_url")
         entries = []
@@ -3205,7 +3772,14 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(400, {"error": "not a suno clip id or song URL"})
                 origin_id = m.group(1)
                 origin_url = "https://suno.com/song/" + origin_id
-            entries.append({"id": origin_id, "title": title, "url": origin_url})
+            entries.append({"id": origin_id, "title": title,
+                            "url": origin_url,
+                            "artist": single_artist.strip(),
+                            "album": single_album.strip(),
+                            # single-track title is a search-result
+                            # hint, not a lock; only batch titles
+                            # (and catalog titles) lock identity.
+                            "_title_hint": True})
         else:
             return self._json(400, {"error":
                 "missing id, playlist_url or entries"})
@@ -3258,6 +3832,13 @@ class Handler(BaseHTTPRequestHandler):
                     # (additive, optional); playlist expansion
                     # stamps the playlist/album name on every job.
                     "album": e.get("album") or album_name,
+                    # supplied metadata persists on the job (1.5.0)
+                    # so claim/complete/registration and any retry
+                    # all see the same locks.
+                    "supplied_artist": (e.get("artist") or "").strip(),
+                    "supplied_title": "" if e.get("_title_hint")
+                                      else (e.get("title") or ""),
+                    "supplied_album": (e.get("album") or "").strip(),
                     "status": "queued", "error": None, "attempt": 0,
                     "added_at": now_iso(), "finished_at": None,
                     "tag_source": None,
