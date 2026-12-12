@@ -20,7 +20,7 @@ import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 BASE = os.path.dirname(os.path.abspath(__file__))
 QUEUE_FILE = os.path.join(BASE, "queue.json")
 LIBRARY_FILE = os.path.join(BASE, "library.json")
@@ -503,8 +503,9 @@ def yt_dlp_json(args, timeout=120):
     Retries on 429 with backoff (logged); other failures return as-is."""
     # NOTE: no --no-playlist here: ytsearch/scsearch results ARE playlists
     # and --no-playlist makes yt-dlp hit YouTube's bot-check path.
-    cmd = [YTDLP, "--dump-json", "--no-download", "--no-warnings"] + \
-        YTDLP_FLAGS + args
+    # warnings stay on (stderr; stdout is the json): they name the
+    # cause when youtube walls the box, the error line alone doesn't.
+    cmd = [YTDLP, "--dump-json", "--no-download"] + YTDLP_FLAGS + args
     p = None
     for attempt in range(3):
         p = run(cmd, timeout=timeout)
@@ -516,6 +517,11 @@ def yt_dlp_json(args, timeout=120):
         print("rate-limit: yt-dlp 429, sleeping %.1fs (attempt %d/3)"
               % (wait, attempt + 1), flush=True)
         time.sleep(wait)
+    if p.returncode != 0:
+        for ln in (p.stderr or "").splitlines():
+            ln = ln.strip()
+            if ln.startswith(("WARNING:", "ERROR:")):
+                print("yt-dlp: %s" % ln[:300], flush=True)
     out = []
     for line in (p.stdout or "").splitlines():
         line = line.strip()
@@ -991,6 +997,95 @@ def fetch_cover(thumb, subdir, stem, tmpdir, source):
     return None, None
 
 
+# ---- youtube wall circuit breaker (1.3.1, Dec 11, 2026) -------------
+# youtube can wall this box at the player-API layer: every client
+# (tv, tv_downgraded, web_safari, android_vr, visionos) gets HTTP 403
+# on the player API JSON, with or without cookies, so yt-dlp sees only
+# storyboard images and every download fails "requested format is not
+# available". Dec 11 that burned a 323-job batch at ~13 jobs/min for
+# 25 minutes -- hammering a wall only keeps the IP/session hot. So:
+# after YT_WALL_THRESHOLD consecutive wall failures, youtube jobs stop
+# being claimed for a pause (30m, doubling to a 4h cap); queued jobs
+# stay queued, other sources keep flowing. When the pause expires one
+# probe job is allowed through (half-open); success closes the
+# breaker, another wall failure reopens it with the doubled pause.
+# The breaker is in-memory only: a service restart resets it, which is
+# fine -- the next wall failure streak reopens it within 5 jobs.
+YT_WALL_THRESHOLD = 5
+YT_WALL_PAUSE_START = 1800.0     # 30m
+YT_WALL_PAUSE_CAP = 14400.0      # 4h
+_yt_breaker = {"streak": 0, "open_until": 0.0,
+               "pause": YT_WALL_PAUSE_START, "probing": False}
+
+_YT_WALL_PATTERNS = (
+    "requested format is not available",
+    "only images are available",
+    "sign in to confirm",
+    "unable to download api page: http error 403",
+)
+
+
+def _is_youtube_wall(text):
+    """True when yt-dlp output matches the player-API wall signature
+    (formats withheld / bot-check), as opposed to a per-video failure
+    like private/removed/age-gated."""
+    low = (text or "").lower()
+    return any(p in low for p in _YT_WALL_PATTERNS)
+
+
+def _yt_claim_allowed_locked(now=None):
+    """May a worker claim a youtube job right now? Caller holds
+    state_lock. Half-open: the first claim after a pause expires is
+    the probe; no other youtube job is claimed until it resolves."""
+    now = time.time() if now is None else now
+    if _yt_breaker["open_until"] > now:
+        return False
+    if _yt_breaker["streak"] >= YT_WALL_THRESHOLD:
+        if _yt_breaker["probing"]:
+            return False
+        _yt_breaker["probing"] = True
+    return True
+
+
+def _yt_record_success():
+    with state_lock:
+        _yt_breaker.update(streak=0, open_until=0.0,
+                           pause=YT_WALL_PAUSE_START, probing=False)
+
+
+def _yt_record_failure(wall, now=None):
+    """Record a youtube job failure. Wall failures count toward the
+    breaker; a non-wall failure (private video etc.) is inconclusive
+    for a half-open probe, so it just releases the probe slot."""
+    now = time.time() if now is None else now
+    with state_lock:
+        _yt_breaker["probing"] = False
+        if not wall:
+            return None
+        _yt_breaker["streak"] += 1
+        if _yt_breaker["streak"] < YT_WALL_THRESHOLD:
+            return None
+        pause = _yt_breaker["pause"]
+        _yt_breaker["open_until"] = now + pause
+        _yt_breaker["pause"] = min(pause * 2, YT_WALL_PAUSE_CAP)
+    print("youtube-wall: breaker open, pausing youtube jobs %.0fs "
+          "(streak %d)" % (pause, _yt_breaker["streak"]), flush=True)
+    return pause
+
+
+def _yt_breaker_status(now=None):
+    now = time.time() if now is None else now
+    with state_lock:
+        open_until = _yt_breaker["open_until"]
+        return {
+            "open": open_until > now,
+            "cooldown_until": (datetime.fromtimestamp(
+                open_until, timezone.utc).isoformat().replace(
+                    "+00:00", "Z") if open_until > now else None),
+            "wall_streak": _yt_breaker["streak"],
+        }
+
+
 def process_job(job):
     job_id = job["job_id"]
     source = job["source"]
@@ -1055,7 +1150,13 @@ def process_job(job):
                 url = job.get("origin_url") or ("https://soundcloud.com/" + origin_id)
             # 1. download best audio + metadata
             out_tmpl = os.path.join(tmpdir, "audio.%(ext)s")
-            cmd = [YTDLP, "--no-playlist", "--no-warnings"] + YTDLP_FLAGS + [
+            # no --no-warnings: the warnings are where yt-dlp names
+            # the real cause (player-API 403, bot-check, SABR) while
+            # the final error only says "requested format is not
+            # available" (Dec 11, 2026 -- that hid the root cause of
+            # a 323-job failure batch). stderr is captured, so the
+            # warnings cost nothing and get logged on failure below.
+            cmd = [YTDLP, "--no-playlist"] + YTDLP_FLAGS + [
                    "-f", "bestaudio/best", "--write-info-json",
                    "-o", out_tmpl, url]
             p = None
@@ -1077,8 +1178,18 @@ def process_job(job):
             # handling turns it into a failed job instead.
             _check_cancelled(job_id)
             if p.returncode != 0:
-                err = (p.stderr or p.stdout or "yt-dlp failed").strip().splitlines()
-                raise RuntimeError("download failed: " + (err[-1][:200] if err else "unknown"))
+                lines = [ln.strip() for ln in
+                         (p.stderr or "").splitlines() if ln.strip()]
+                for ln in lines:
+                    if ln.startswith(("WARNING:", "ERROR:")):
+                        print("yt-dlp: %s" % ln[:300], flush=True)
+                warn = next((ln for ln in lines
+                             if ln.startswith("WARNING:")), "")
+                err = lines[-1] if lines else "yt-dlp failed"
+                msg = "download failed: " + err[:160]
+                if warn:
+                    msg += " | " + warn[:120]
+                raise RuntimeError(msg[:290])
             info_path = os.path.join(tmpdir, "audio.info.json")
             info = {}
             if os.path.exists(info_path):
@@ -1240,6 +1351,8 @@ def process_job(job):
         save_ledger()
         set_job(job_id, status="done", finished_at=now_iso(),
                 tag_source=tag_source)
+        if source == "youtube":
+            _yt_record_success()
     except _Cancelled:
         # cancelled: drop the job from the queue entirely and delete
         # any partial output, same as the failure path. the tmpdir
@@ -1248,10 +1361,14 @@ def process_job(job):
             queue[:] = [j for j in queue if j["job_id"] != job_id]
         save_queue()
         _remove_partial_files(source, origin_id)
+        if source == "youtube":
+            _yt_record_failure(wall=False)
         print("cancelled: job %s abandoned" % job_id, flush=True)
     except Exception as e:
         set_job(job_id, status="failed", error=str(e)[:300],
                 finished_at=now_iso())
+        if source == "youtube":
+            _yt_record_failure(wall=_is_youtube_wall(str(e)))
         # no ledger write on failure (1.2.0): a failed download is
         # not "handled" -- it stays retryable, and a tombstone an
         # explicit redownload was trying to lift stays deleted.
@@ -1270,11 +1387,18 @@ def worker_loop():
         job = None
         with state_lock:
             for j in queue:
-                if j["status"] == "queued":
-                    # claim atomically so two workers never take one job
-                    j["status"] = "downloading"
-                    job = dict(j)
-                    break
+                if j["status"] != "queued":
+                    continue
+                if j.get("source") == "youtube" and \
+                        not _yt_claim_allowed_locked():
+                    # youtube wall breaker open (or half-open probe
+                    # in flight): leave youtube jobs queued, keep
+                    # claiming other sources behind them.
+                    continue
+                # claim atomically so two workers never take one job
+                j["status"] = "downloading"
+                job = dict(j)
+                break
         if job:
             save_queue()
             process_job(job)
@@ -1624,6 +1748,7 @@ class Handler(BaseHTTPRequestHandler):
                      "used_bytes": usage.used,
                      "music_audio_bytes": music_audio_bytes()},
             "queue": counts,
+            "youtube_wall": _yt_breaker_status(),
         })
 
     def _login(self):
