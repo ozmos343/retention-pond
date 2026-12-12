@@ -1244,7 +1244,20 @@ def correct_tags(*, source, origin_id, raw_title, uploader,
                  "title": "heuristic", "album": "native"}
     confidence = 0.5
 
-    # fingerprint (actual recording identity)
+    # authoritative names (1.5.1): manual > supplied/catalog lock.
+    # every lookup below must query with these, never with the
+    # pre-lock native/heuristic names the locks are about to
+    # override -- searching 'itsRucka' + '~ Rucka Rucka Ali'
+    # suffixed title missed musicbrainz, cached the negative
+    # under the wrong key, and the track landed album-empty
+    # until a manual retag re-queried with corrected names.
+    auth_artist = (manual.get("artist") if manual and not force
+                   else None) or locks.get("artist")
+    auth_title = (manual.get("title") if manual and not force
+                  else None) or locks.get("title")
+
+    # fingerprint (actual recording identity; queried by
+    # fingerprint hash, not by name, so no pre-lock query issue)
     fp = acoustid_lookup(mp3_path) if (allow_network and mp3_path) \
         else None
     if fp and cover and fp.get("artist"):
@@ -1259,7 +1272,15 @@ def correct_tags(*, source, origin_id, raw_title, uploader,
             review = "cover-marker fingerprint named original artist"
     if fp:
         acoustid_id = fp.get("acoustid_id")
-        mb_id = fp.get("mb_recording_id")
+        # a fingerprint naming a different artist than the
+        # authoritative one is the original recording or a wrong
+        # association: its album/date/recording id belong to that
+        # other artist and must not fill under the lock (1.5.1).
+        fp_foreign = bool(auth_artist and fp.get("artist")
+                          and not artist_matches(auth_artist,
+                                                 fp["artist"]))
+        if not fp_foreign:
+            mb_id = fp.get("mb_recording_id")
         strong = fp.get("score", 0) >= ACOUSTID_OVERRIDE_SCORE
         if fp.get("artist") and "artist" not in locks and \
                 (strong or artist_matches(artist, fp["artist"])):
@@ -1269,33 +1290,65 @@ def correct_tags(*, source, origin_id, raw_title, uploader,
                 source_of["artist"] = "fingerprint"
             artist = fp["artist"]
             confidence = max(confidence, fp.get("score", 0))
-        if fp.get("title") and "title" not in locks and \
-                (strong or title_matches(title, fp["title"], artist)):
+        if fp.get("title") and "title" not in locks \
+                and not fp_foreign and \
+                (strong or title_matches(title, fp["title"],
+                                         auth_artist or artist)):
             title = fp["title"]
             source_of["title"] = "fingerprint"
-        if fp.get("album") and "album" not in locks and not album:
+        if fp.get("album") and "album" not in locks and not album \
+                and not fp_foreign:
             album = fp["album"]
             source_of["album"] = "fingerprint"
-        if fp.get("date") and not date:
+        if fp.get("date") and not date and not fp_foreign:
             date = fp["date"]
 
-    # musicbrainz text search (both orientations of a dash title:
-    # a strong match for the swapped orientation is the unswap
-    # evidence the heuristic alone cannot produce)
+    # musicbrainz text search. primary candidate queries the
+    # authoritative names (1.5.1): locked/manual artist and/or
+    # title where they exist, the unlocked side normalized
+    # against them (affix-stripped as the final title would be).
+    # the swapped dash orientation remains a fallback only when
+    # the artist is not authoritative -- a strong match there is
+    # the unswap evidence the heuristic alone cannot produce.
+    # when the artist IS authoritative there is no fallback
+    # candidate: searching a name the lock overrides can only
+    # fill album/date/ids from the wrong artist's recording.
+    # negatives cached under pre-lock keys are simply never
+    # queried for locked tracks again; no cache purge needed.
     need_text = allow_network and (
         "artist" not in locks or not album or not mb_id)
-    if need_text and not (cover and "artist" not in locks):
-        candidates = [(artist, title)]
-        raw = clean_title(raw_title or "")
-        if " - " in raw:
-            left, right = [x.strip() for x in raw.split(" - ", 1)]
-            if _norm_artist(right) != _norm_artist(artist):
-                candidates.append((right, left))
-        for cand_artist, cand_title in candidates:
+    if need_text and not (cover and not auth_artist):
+        query_artist = auth_artist or artist
+        if auth_title:
+            query_title = _strip_artist_affixes(auth_title,
+                                                query_artist)
+        elif auth_artist:
+            query_title = _strip_artist_affixes(title, auth_artist)
+        else:
+            query_title = title
+        # (artist, title, is_unswap_fallback)
+        candidates = [(query_artist, query_title, False)]
+        if not auth_artist:
+            raw = clean_title(raw_title or "")
+            if " - " in raw:
+                left, right = [x.strip()
+                               for x in raw.split(" - ", 1)]
+                if _norm_artist(right) != _norm_artist(query_artist):
+                    # with a locked title the fallback keeps it:
+                    # the question is only who the artist is
+                    candidates.append(
+                        (right, query_title if auth_title else left,
+                         True))
+        seen = set()
+        for cand_artist, cand_title, swapped in candidates:
+            key = (_norm_artist(cand_artist),
+                   _norm_title(cand_artist, cand_title))
+            if key in seen:
+                continue
+            seen.add(key)
             mb = mb_search(cand_artist, cand_title, duration)
             if not mb:
                 continue
-            swapped = _norm_artist(cand_artist) != _norm_artist(artist)
             if swapped and mb["score"] < MB_OVERRIDE_SCORE:
                 continue
             if "artist" not in locks and mb.get("artist") and \
@@ -1315,7 +1368,7 @@ def correct_tags(*, source, origin_id, raw_title, uploader,
                 date = mb["date"]
             mb_id = mb_id or mb.get("mb_recording_id")
             break
-    elif cover and "artist" not in locks and not fp:
+    elif cover and not auth_artist and not fp:
         review = review or "cover marker, no supplied/fingerprint artist"
 
     # supplied locks win over everything automated

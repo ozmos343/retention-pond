@@ -195,6 +195,98 @@ class PrecedenceTest(unittest.TestCase):
         self.assertEqual(r["tags"]["artist"], "Real Artist")
         self.assertEqual(r["tags"]["title"], "Song")
 
+    def test_locked_names_are_the_mb_query(self):
+        # 1.5.1 regression: registration-shaped input -- native
+        # channel name + suffixed title, supplied lock. the mb
+        # search must query locked artist/title (affix-stripped),
+        # not the pre-lock names, and an 80-score hit fills the
+        # album (the locked primary is not an unswap candidate,
+        # so the 90 override gate must not apply to it).
+        calls = []
+
+        def mb(artist, title, duration=None):
+            calls.append((artist, title))
+            if (artist, title) == ("Rucka Rucka Ali", "Am I Gay?"):
+                return {"artist": "Rucka Rucka Ali",
+                        "title": "Am I Gay?",
+                        "album": "Everything is Racist",
+                        "date": "2011", "score": 80,
+                        "mb_recording_id": "m1",
+                        "mb_release_id": "r1"}
+            return None
+        app.mb_search = mb
+        r = correct(raw_title="Am I Gay? ~ Rucka Rucka Ali",
+                    uploader="itsRucka", native_artist="itsRucka",
+                    native_title="Am I Gay? ~ Rucka Rucka Ali",
+                    supplied={"artist": "Rucka Rucka Ali",
+                              "title": "Am I Gay? ~ Rucka Rucka Ali"},
+                    allow_network=True)
+        self.assertEqual(calls, [("Rucka Rucka Ali", "Am I Gay?")])
+        self.assertEqual(r["tags"]["artist"], "Rucka Rucka Ali")
+        self.assertEqual(r["tags"]["title"], "Am I Gay?")
+        self.assertEqual(r["tags"]["album"],
+                         "Everything is Racist")
+        self.assertEqual(r["mb_recording_id"], "m1")
+
+    def test_catalog_lock_fills_album_at_registration(self):
+        # same shape via catalog origin id, no supplied fields
+        # (in-flight drain job enqueued before the artist field)
+        calls = []
+
+        def mb(artist, title, duration=None):
+            calls.append((artist, title))
+            if artist == "Rucka Rucka Ali":
+                return {"artist": artist, "title": title,
+                        "album": "Some Album", "date": None,
+                        "score": 78, "mb_recording_id": "m2",
+                        "mb_release_id": None}
+            return None
+        app.mb_search = mb
+        r = correct(origin_id="hB1LVqIcYVo",
+                    raw_title="Am I Gay? (Music Video) "
+                              "~ Rucka Rucka Ali",
+                    uploader="itsRucka", native_artist="itsRucka",
+                    native_title="Am I Gay? (Music Video) "
+                                 "~ Rucka Rucka Ali",
+                    supplied={"artist": None, "title": None,
+                              "album": None},
+                    allow_network=True)
+        self.assertEqual(calls[0][0], "Rucka Rucka Ali")
+        self.assertNotIn("itsRucka", [c[0] for c in calls])
+        self.assertEqual(r["tags"]["album"], "Some Album")
+        self.assertEqual(r["tag_source"], "supplied-catalog")
+
+    def test_no_fallback_search_under_artist_lock(self):
+        # locked primary misses -> no searching the overridden
+        # native name for album fill from the wrong artist
+        calls = []
+        app.mb_search = lambda a, t, d=None: calls.append(a) or None
+        r = correct(raw_title="Song - Wrong Artist",
+                    uploader="chan", native_artist="Song",
+                    native_title="Wrong Artist",
+                    supplied={"artist": "Real Artist",
+                              "title": "Song"},
+                    allow_network=True)
+        self.assertEqual(calls, ["Real Artist"])
+        self.assertEqual(r["tags"]["album"], "")
+
+    def test_fingerprint_album_not_filled_under_foreign_lock(self):
+        # fingerprint names a different artist than the lock:
+        # its album/date/recording id must not fill
+        app.acoustid_lookup = lambda p: {
+            "artist": "Original Artist", "title": "Song",
+            "album": "Original Album", "date": "1999",
+            "score": 0.95, "acoustid_id": "a1",
+            "mb_recording_id": "m-orig", "mb_release_id": None}
+        r = correct(raw_title="Song", uploader="chan",
+                    native_artist="chan", native_title="Song",
+                    supplied={"artist": "Cover Artist",
+                              "title": "Song"},
+                    mp3_path="/tmp/x.mp3", allow_network=True)
+        self.assertEqual(r["tags"]["artist"], "Cover Artist")
+        self.assertEqual(r["tags"]["album"], "")
+        self.assertIsNone(r["mb_recording_id"])
+
     def test_network_failure_falls_through(self):
         def boom(*a, **k):
             raise RuntimeError("network down")
