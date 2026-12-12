@@ -4,6 +4,7 @@
 Single-process stdlib service (ThreadingHTTPServer + worker thread).
 Endpoints on 127.0.0.1:8471 by default. See task spec for the contract.
 """
+import base64
 import difflib
 import hashlib
 import hmac
@@ -11,6 +12,7 @@ import json
 import os
 import random
 import re
+import secrets
 import shutil
 import subprocess
 import threading
@@ -20,12 +22,17 @@ import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.3.1"
+VERSION = "1.4.0"
 BASE = os.path.dirname(os.path.abspath(__file__))
 QUEUE_FILE = os.path.join(BASE, "queue.json")
 LIBRARY_FILE = os.path.join(BASE, "library.json")
 HISTORY_FILE = os.path.join(BASE, "history.json")
 LEDGER_FILE = os.path.join(BASE, "ledger.json")
+DELEGATES_FILE = os.path.join(BASE, "delegates.json")
+# delegate artifact staging (1.4.0): uploads land here, outside the
+# audio dir, and only move into the library at complete-time after
+# sha256 + ffprobe verification. see the delegate section below.
+STAGED_DIR = os.path.join(BASE, "staged")
 # playlist expansion queues at most this many NEW tracks per
 # submission (oz, Dec 11, 2026): already-present, already-queued and
 # ledger-deleted tracks are filtered out BEFORE the cap applies, so
@@ -124,6 +131,9 @@ library = []        # list of completed entries
 history = []        # done jobs moved out of the queue, newest first
 ledger = []         # download ledger: one entry per track ever
                     # downloaded, present or tombstoned (see below)
+delegates = []      # delegate records (1.4.0): token hashes, wall
+                    # state per source, last-seen. delegate-zero
+                    # (the master's own workers) is one of them.
 _mb_lock = threading.Lock()
 _mb_last = 0.0
 _host_lock = threading.Lock()
@@ -147,18 +157,30 @@ def save_json(path, data):
 
 
 def load_state():
-    global queue, library, history, ledger
+    global queue, library, history, ledger, delegates
     with state_lock:
         queue = load_json(QUEUE_FILE, [])
         library = load_json(LIBRARY_FILE, [])
         history = load_json(HISTORY_FILE, [])
         ledger = load_json(LEDGER_FILE, [])
+        delegates = load_json(DELEGATES_FILE, [])
         # one-time migration, then a no-op: fill in ledger entries
         # for tracks downloaded before the ledger existed. only
         # ever ADDS missing entries (see _backfill_ledger_locked).
         backfilled = _backfill_ledger_locked()
+        _zero_delegate_locked()
+        # jobs left downloading/tagging by a previous process are
+        # not running anymore (their worker died with it; external
+        # delegates' leases may still be live, so only unleased or
+        # expired-lease jobs reset -- a delegate mid-upload across a
+        # master restart can still complete under its lease).
+        reset = _expire_leases_locked(time.time(), reset_unleased=True)
+        _sweep_staged_locked()
     if backfilled:
         save_ledger()
+    if reset:
+        save_queue()
+    save_delegates()
 
 
 def save_queue():
@@ -179,6 +201,11 @@ def save_history():
 def save_ledger():
     with state_lock:
         save_json(LEDGER_FILE, ledger)
+
+
+def save_delegates():
+    with state_lock:
+        save_json(DELEGATES_FILE, delegates)
 
 
 # ---------------------------------------------------------------- ledger
@@ -1086,6 +1113,432 @@ def _yt_breaker_status(now=None):
         }
 
 
+# ---- delegates (1.4.0, Dec 11, 2026) ----------------------------------
+# master/delegate: this pond stays the authority for queue, library
+# and ledger; delegate processes on other egresses claim jobs under
+# leases, download there, and ship finished artifacts back for
+# verification + atomic registration. why: youtube walled this box's
+# ip at the player api (see breaker above) while other egresses
+# extracted the same tracks cleanly -- egress reputation per source
+# is the scarce resource, so wall state is tracked per delegate per
+# source and routing treats a walled egress as a scheduling fact.
+# spec: retention-pond-playlists/delegate-vs-p2p-sketch.md §3.
+#
+# the master's own workers are delegate-zero: same claim path, same
+# pacing, same wall table. its youtube wall entry mirrors the 1.3.1
+# breaker (_yt_breaker stays the in-memory source for that one
+# entry, so a restart resets it exactly as 1.3.1 did; external
+# delegates' wall state persists in delegates.json).
+#
+# trust: a delegate token claims jobs and submits artifacts for jobs
+# it holds, nothing else. presented anywhere else it gets 401.
+# tokens are shown once at creation; only sha256 hashes are stored.
+LEASE_SECS = 600
+HEARTBEAT_SECS = 30
+DELEGATE_OFFLINE_SECS = 120
+ARTIFACT_MAX_BYTES = 50 * 1024 * 1024
+COVER_MAX_BYTES = 2 * 1024 * 1024
+MIN_DELEGATE_VERSION = "1.0.0"
+# pacing (spec §3.4): at most this many concurrent jobs per delegate
+# per source, and a cooldown after each job before that delegate may
+# claim that source again. burning a fresh ip the way ec2's got
+# burned is the failure this exists to prevent.
+DELEGATE_SOURCE_CONCURRENCY = 2
+DELEGATE_COOLDOWN_SECS = 5.0
+DELEGATE_COOLDOWN_JITTER_SECS = 5.0
+# ordinary failures requeue until this many attempts, then failed
+# (retryable from the ui / resubmit, as always). wall failures never
+# consume attempts: the job is not poisoned, the egress is.
+MAX_JOB_ATTEMPTS = 3
+ZERO_DELEGATE_ID = "dlg_zero"
+
+
+def _iso_from_epoch(ts):
+    return datetime.fromtimestamp(
+        ts, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _wall_entry():
+    return {"streak": 0, "open_until": 0.0,
+            "pause": YT_WALL_PAUSE_START, "probing": False,
+            "last_success_at": None, "next_claim_at": 0.0,
+            "reported_state": None, "reported_cooldown_until": 0.0}
+
+
+def _zero_delegate_locked():
+    """The master's own workers as a delegate record. Caller holds
+    state_lock. Created on first sight; never revocable, no token."""
+    for d in delegates:
+        if d.get("delegate_id") == ZERO_DELEGATE_ID:
+            return d
+    zero = {"delegate_id": ZERO_DELEGATE_ID, "name": "master",
+            "token_hash": None, "created_at": now_iso(),
+            "last_seen_at": None, "revoked": False, "is_zero": True,
+            "sources": list(KNOWN_SOURCES),
+            "concurrency": MAX_WORKERS, "hostname": "master",
+            "version": VERSION, "wall": {}}
+    delegates.append(zero)
+    return zero
+
+
+def _delegate_by_id_locked(delegate_id):
+    for d in delegates:
+        if d.get("delegate_id") == delegate_id:
+            return d
+    return None
+
+
+def _sync_zero_wall_locked():
+    """Mirror the 1.3.1 youtube breaker into delegate-zero's wall
+    table. Caller holds state_lock."""
+    zero = _zero_delegate_locked()
+    entry = zero.setdefault("wall", {}).setdefault("youtube",
+                                                   _wall_entry())
+    entry["streak"] = _yt_breaker["streak"]
+    entry["open_until"] = _yt_breaker["open_until"]
+    entry["pause"] = _yt_breaker["pause"]
+    entry["probing"] = _yt_breaker["probing"]
+    return entry
+
+
+def _bearer_token(handler):
+    auth = handler.headers.get("Authorization", "")
+    if auth.startswith("Bearer ") and auth[len("Bearer "):].strip():
+        return auth[len("Bearer "):].strip()
+    return None
+
+
+def _delegate_for_token(token):
+    """The delegate record a bearer token belongs to, or None.
+    Hashes the presented token and constant-time-compares against
+    every stored hash (no early exit on match position)."""
+    if not token:
+        return None
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    found = None
+    with state_lock:
+        for d in delegates:
+            stored = d.get("token_hash")
+            if stored and hmac.compare_digest(digest, stored):
+                found = d
+    return found
+
+
+def _expire_leases_locked(now, reset_unleased=False):
+    """Return jobs whose lease expired to queued (attempt unchanged:
+    the job didn't fail, the delegate vanished). Caller holds
+    state_lock. Returns how many jobs were reset."""
+    reset = 0
+    touched = set()
+    for j in queue:
+        if j.get("status") not in ("downloading", "tagging"):
+            continue
+        expires = j.get("lease_expires_at")
+        if expires is not None and expires > now:
+            continue
+        if expires is None and not reset_unleased:
+            continue
+        touched.add((j.get("delegate_id"), j.get("source")))
+        if j.get("cancelled"):
+            # cancelled while leased and the delegate never came
+            # back: expiry finishes the cancel instead of requeueing
+            # a job no claim will ever take.
+            j["status"] = "cancelled-drop"
+            reset += 1
+            continue
+        j["status"] = "queued"
+        for k in ("delegate_id", "lease_id", "lease_expires_at",
+                  "claimed_at", "claimed_epoch"):
+            j.pop(k, None)
+        reset += 1
+    queue[:] = [j for j in queue
+                if j.get("status") != "cancelled-drop"]
+    if touched:
+        # a half-open probe whose lease just expired must not block
+        # its source forever: release probing where no active lease
+        # for that delegate+source remains.
+        for delegate_id, source in touched:
+            active = any(
+                j.get("delegate_id") == delegate_id
+                and j.get("source") == source
+                and j.get("status") in ("downloading", "tagging")
+                for j in queue)
+            if active:
+                continue
+            d = _delegate_by_id_locked(delegate_id)
+            if d is not None:
+                entry = (d.get("wall") or {}).get(source)
+                if entry is not None:
+                    entry["probing"] = False
+            if delegate_id == ZERO_DELEGATE_ID and source == "youtube":
+                _yt_breaker["probing"] = False
+    return reset
+
+
+def _sweep_staged_locked():
+    """Delete staged uploads that no live lease can still complete.
+    Caller holds state_lock. Runs at startup: a crash mid-complete
+    leaves either a staged file with no library entry (swept here,
+    job requeued by lease expiry) or a registered track."""
+    try:
+        names = os.listdir(STAGED_DIR)
+    except OSError:
+        return
+    live = {j["job_id"] for j in queue
+            if j.get("status") in ("downloading", "tagging")
+            and (j.get("lease_expires_at") or 0) > time.time()}
+    for name in names:
+        job_id = name.rsplit(".", 1)[0]
+        if job_id in live and (name.endswith(".mp3")
+                               or name.endswith(".json")):
+            continue
+        try:
+            os.unlink(os.path.join(STAGED_DIR, name))
+        except OSError:
+            pass
+
+
+def _wall_state_name(entry, now):
+    if entry is None:
+        return "healthy"
+    if entry.get("open_until", 0) > now or \
+            entry.get("reported_cooldown_until", 0) > now:
+        return "walled"
+    if entry.get("streak", 0) >= YT_WALL_THRESHOLD:
+        return "cooldown"      # pause elapsed; next claim is the probe
+    if entry.get("streak", 0) > 0:
+        return "suspect"
+    return "healthy"
+
+
+def _source_claimable_locked(delegate, source, now):
+    """May this delegate claim this source right now? Caller holds
+    state_lock. Marks the half-open probe when it lets one through,
+    so callers must only ask when they will actually claim."""
+    if delegate.get("delegate_id") == ZERO_DELEGATE_ID \
+            and source == "youtube":
+        return _yt_claim_allowed_locked(now)
+    entry = (delegate.get("wall") or {}).get(source)
+    if entry is None:
+        return True
+    if entry.get("open_until", 0) > now:
+        return False
+    if entry.get("reported_cooldown_until", 0) > now:
+        # the delegate itself reports walled: honour it even when
+        # master-observed streak disagrees (the delegate knows its
+        # own egress). the reverse -- delegate claims healthy while
+        # master streak says walled -- is NOT honoured: master-
+        # observed outcomes win.
+        return False
+    if entry.get("streak", 0) >= YT_WALL_THRESHOLD:
+        if entry.get("probing"):
+            return False
+        entry["probing"] = True
+    return True
+
+
+def claim_jobs(delegate_id, max_jobs, now=None):
+    """Claim up to max_jobs queued jobs for a delegate under 600s
+    leases. The one claim path: external delegates and delegate-zero
+    alike. Returns lease dicts, or None when the delegate is unknown
+    or revoked. Fairness default (spec §6.4): no priority for
+    delegate-zero -- caps and pacing bound everyone, first poll
+    wins."""
+    now = time.time() if now is None else now
+    leases = []
+    with state_lock:
+        if delegate_id == ZERO_DELEGATE_ID:
+            _zero_delegate_locked()
+        delegate = _delegate_by_id_locked(delegate_id)
+        if delegate is None or delegate.get("revoked"):
+            return None
+        _expire_leases_locked(now)
+        # cancelled queued jobs are dropped on sight (with partial
+        # files), not left for a claim that will never take them.
+        cancelled = [j for j in queue if j.get("status") == "queued"
+                     and j.get("cancelled")]
+        if cancelled:
+            drop = {id(j) for j in cancelled}
+            queue[:] = [j for j in queue if id(j) not in drop]
+            for j in cancelled:
+                _remove_partial_files(j.get("source"),
+                                      j.get("origin_id"))
+        sources = delegate.get("sources") or list(KNOWN_SOURCES)
+        cap = delegate.get("concurrency") or DELEGATE_SOURCE_CONCURRENCY
+        cap = max(1, min(int(cap), 8))
+        active = [j for j in queue
+                  if j.get("delegate_id") == delegate_id
+                  and j.get("status") in ("downloading", "tagging")]
+        room = min(max_jobs, cap - len(active))
+        if room <= 0:
+            if cancelled:
+                save_json(QUEUE_FILE, queue)
+            return []
+        per_source = {}
+        for j in active:
+            per_source[j.get("source")] = \
+                per_source.get(j.get("source"), 0) + 1
+        for j in queue:
+            if len(leases) >= room:
+                break
+            if j.get("status") != "queued" or j.get("cancelled"):
+                continue
+            source = j.get("source")
+            if source not in sources:
+                continue
+            if per_source.get(source, 0) >= \
+                    DELEGATE_SOURCE_CONCURRENCY:
+                continue
+            entry = (delegate.get("wall") or {}).get(source)
+            if entry is not None and \
+                    entry.get("next_claim_at", 0) > now:
+                continue            # pacing cooldown for this source
+            if not _source_claimable_locked(delegate, source, now):
+                continue
+            lease_id = secrets.token_hex(16)
+            j["status"] = "downloading"
+            j["delegate_id"] = delegate_id
+            j["lease_id"] = lease_id
+            j["lease_expires_at"] = now + LEASE_SECS
+            j["claimed_at"] = _iso_from_epoch(now)
+            j["claimed_epoch"] = now
+            per_source[source] = per_source.get(source, 0) + 1
+            leases.append({
+                "job_id": j["job_id"], "lease_id": lease_id,
+                "expires_at": _iso_from_epoch(now + LEASE_SECS),
+                "source": source, "origin_id": j.get("origin_id"),
+                "title": j.get("title", ""),
+                "url": j.get("origin_url") or
+                       _default_origin_url(source, j.get("origin_id")),
+                "album": j.get("album", ""),
+                "attempt": int(j.get("attempt") or 0) + 1,
+            })
+        name = delegate.get("name")
+    if leases or cancelled:
+        save_queue()
+        save_delegates()
+        for lease in leases:
+            print("delegate: %s claimed job %s (%s %s)" % (
+                name, lease["job_id"], lease["source"],
+                lease["origin_id"]), flush=True)
+    return leases
+
+
+def record_delegate_outcome(delegate_id, source, success, wall=False,
+                            now=None):
+    """Feed a finished job's outcome into the delegate's per-source
+    wall table + pacing cooldown. Success resets the breaker; wall
+    failure counts toward it (5 -> pause 30m doubling to 4h, one
+    half-open probe); ordinary failure only releases the probe."""
+    now = time.time() if now is None else now
+    cooldown = now + DELEGATE_COOLDOWN_SECS + random.uniform(
+        0, DELEGATE_COOLDOWN_JITTER_SECS)
+    with state_lock:
+        delegate = _delegate_by_id_locked(delegate_id)
+        if delegate is None:
+            return
+        entry = delegate.setdefault("wall", {}).setdefault(
+            source, _wall_entry())
+        entry["next_claim_at"] = cooldown
+        entry["probing"] = False
+        if success:
+            entry.update(streak=0, open_until=0.0,
+                         pause=YT_WALL_PAUSE_START,
+                         last_success_at=_iso_from_epoch(now),
+                         reported_state="healthy",
+                         reported_cooldown_until=0.0)
+        elif wall:
+            entry["streak"] = entry.get("streak", 0) + 1
+            if entry["streak"] >= YT_WALL_THRESHOLD:
+                pause = entry.get("pause") or YT_WALL_PAUSE_START
+                entry["open_until"] = now + pause
+                entry["pause"] = min(pause * 2, YT_WALL_PAUSE_CAP)
+                print("delegate: %s walled on %s, pausing %.0fs "
+                      "(streak %d)" % (delegate.get("name"), source,
+                                       pause, entry["streak"]),
+                      flush=True)
+    if delegate_id == ZERO_DELEGATE_ID and source == "youtube":
+        # keep the 1.3.1 breaker (and youtube_wall status) in step;
+        # it is the same fact viewed from the old endpoint.
+        if success:
+            _yt_record_success()
+        else:
+            _yt_record_failure(wall=wall, now=now)
+        with state_lock:
+            entry = _sync_zero_wall_locked()
+            entry["next_claim_at"] = cooldown
+            if success:
+                entry["last_success_at"] = _iso_from_epoch(now)
+    save_delegates()
+
+
+def _staged_paths(job_id):
+    """Staged artifact + meta paths for a job. job_id is server-
+    generated, but validated anyway: it arrives in a url path."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", job_id) \
+            or ".." in job_id:
+        return None, None
+    return (os.path.join(STAGED_DIR, job_id + ".mp3"),
+            os.path.join(STAGED_DIR, job_id + ".json"))
+
+
+def _probe_audio(path):
+    """ffprobe a staged artifact: returns duration seconds (float)
+    when it decodes as audio, else None. The master never registers
+    bytes it hasn't verified."""
+    try:
+        p = run(["ffprobe", "-v", "error", "-show_entries",
+                 "format=duration", "-show_entries",
+                 "stream=codec_type", "-of", "json", path], timeout=60)
+        if p.returncode != 0:
+            return None
+        info = json.loads(p.stdout or "{}")
+        if not any(s.get("codec_type") == "audio"
+                   for s in info.get("streams") or []):
+            return None
+        duration = float((info.get("format") or {}).get("duration"))
+        return duration if duration > 0 else None
+    except Exception:
+        return None
+
+
+def _delegate_status_locked(now):
+    """delegates[] for /api/status. Caller holds state_lock."""
+    _sync_zero_wall_locked()
+    out = []
+    for d in delegates:
+        wall = {}
+        for source in d.get("sources") or []:
+            entry = (d.get("wall") or {}).get(source)
+            cooldown = 0.0
+            if entry is not None:
+                cooldown = max(entry.get("open_until", 0),
+                               entry.get("reported_cooldown_until", 0))
+            wall[source] = {
+                "state": _wall_state_name(entry, now),
+                "streak": (entry or {}).get("streak", 0),
+                "cooldown_until": (_iso_from_epoch(cooldown)
+                                   if cooldown > now else None),
+            }
+        last_seen = d.get("last_seen_epoch")
+        out.append({
+            "delegate_id": d.get("delegate_id"),
+            "name": d.get("name"),
+            "online": bool(d.get("is_zero")) or (
+                last_seen is not None
+                and now - last_seen <= DELEGATE_OFFLINE_SECS),
+            "sources": d.get("sources") or [],
+            "active_leases": sum(
+                1 for j in queue
+                if j.get("delegate_id") == d.get("delegate_id")
+                and j.get("status") in ("downloading", "tagging")),
+            "is_zero": bool(d.get("is_zero")),
+            "revoked": bool(d.get("revoked")),
+            "wall": wall,
+        })
+    return out
+
+
 def process_job(job):
     job_id = job["job_id"]
     source = job["source"]
@@ -1350,9 +1803,10 @@ def process_job(job):
         save_library()
         save_ledger()
         set_job(job_id, status="done", finished_at=now_iso(),
-                tag_source=tag_source)
-        if source == "youtube":
-            _yt_record_success()
+                tag_source=tag_source, completed_sha=None)
+        record_delegate_outcome(job.get("delegate_id")
+                                or ZERO_DELEGATE_ID, source,
+                                success=True)
     except _Cancelled:
         # cancelled: drop the job from the queue entirely and delete
         # any partial output, same as the failure path. the tmpdir
@@ -1361,14 +1815,41 @@ def process_job(job):
             queue[:] = [j for j in queue if j["job_id"] != job_id]
         save_queue()
         _remove_partial_files(source, origin_id)
-        if source == "youtube":
-            _yt_record_failure(wall=False)
+        record_delegate_outcome(job.get("delegate_id")
+                                or ZERO_DELEGATE_ID, source,
+                                success=False, wall=False)
         print("cancelled: job %s abandoned" % job_id, flush=True)
     except Exception as e:
-        set_job(job_id, status="failed", error=str(e)[:300],
-                finished_at=now_iso())
-        if source == "youtube":
-            _yt_record_failure(wall=_is_youtube_wall(str(e)))
+        # failure semantics (1.4.0, spec §3.5): a wall failure
+        # requeues without consuming an attempt (the egress is
+        # poisoned, not the job; the breaker pauses that source
+        # for this delegate). an ordinary failure consumes one of
+        # MAX_JOB_ATTEMPTS attempts, then lands in failed,
+        # retryable from the ui / resubmit as always.
+        wall = source == "youtube" and _is_youtube_wall(str(e))
+        attempts = int(job.get("attempt") or 0)
+        if wall:
+            set_job(job_id, status="queued", error=str(e)[:300],
+                    finished_at=None, delegate_id=None, lease_id=None,
+                    lease_expires_at=None)
+            disposition = "requeued (wall)"
+        elif attempts + 1 >= MAX_JOB_ATTEMPTS:
+            set_job(job_id, status="failed", error=str(e)[:300],
+                    finished_at=now_iso(), attempt=attempts + 1,
+                    delegate_id=None, lease_id=None,
+                    lease_expires_at=None)
+            disposition = "failed"
+        else:
+            set_job(job_id, status="queued", error=str(e)[:300],
+                    finished_at=None, attempt=attempts + 1,
+                    delegate_id=None, lease_id=None,
+                    lease_expires_at=None)
+            disposition = "requeued (attempt %d)" % (attempts + 1)
+        print("job %s %s: %s" % (job_id, disposition, str(e)[:200]),
+              flush=True)
+        record_delegate_outcome(job.get("delegate_id")
+                                or ZERO_DELEGATE_ID, source,
+                                success=False, wall=wall)
         # no ledger write on failure (1.2.0): a failed download is
         # not "handled" -- it stays retryable, and a tombstone an
         # explicit redownload was trying to lift stays deleted.
@@ -1382,31 +1863,46 @@ MAX_WORKERS = 3   # bounded concurrency (oz, Dec 9, 2026): a few jobs at
                     # once, never an extraordinary amount; tune as needed
 
 
-def worker_loop():
-    while True:
-        job = None
+def _lease_renewer(job_id, lease_id, stop):
+    """Keep delegate-zero's lease alive while process_job runs
+    (downloads can outlast 600s; expiry is for disappearance, not
+    slowness). External delegates renew over http the same way."""
+    while not stop.wait(LEASE_SECS / 2):
         with state_lock:
             for j in queue:
-                if j["status"] != "queued":
-                    continue
-                if j.get("source") == "youtube" and \
-                        not _yt_claim_allowed_locked():
-                    # youtube wall breaker open (or half-open probe
-                    # in flight): leave youtube jobs queued, keep
-                    # claiming other sources behind them.
-                    continue
-                # claim atomically so two workers never take one job
-                j["status"] = "downloading"
-                job = dict(j)
-                break
-        if job:
-            save_queue()
-            process_job(job)
-            print("rate-limit: sleeping 5.0s cooldown before next job",
-                  flush=True)
-            time.sleep(5)
-        else:
+                if j["job_id"] == job_id and \
+                        j.get("lease_id") == lease_id:
+                    j["lease_expires_at"] = time.time() + LEASE_SECS
+        save_queue()
+
+
+def worker_loop():
+    # delegate-zero (1.4.0): the master's own workers claim through
+    # the same claim_jobs path as external delegates -- same leases,
+    # pacing caps and wall routing, no special-casing. when this
+    # box is walled on youtube and a delegate is healthy, youtube
+    # jobs flow there and these workers keep doing other sources.
+    while True:
+        leases = claim_jobs(ZERO_DELEGATE_ID, 1) or []
+        if not leases:
             time.sleep(2)
+            continue
+        job = find_job(leases[0]["job_id"])
+        if job is None:
+            continue
+        stop = threading.Event()
+        renewer = threading.Thread(
+            target=_lease_renewer,
+            args=(job["job_id"], leases[0]["lease_id"], stop),
+            daemon=True)
+        renewer.start()
+        try:
+            process_job(job)
+        finally:
+            stop.set()
+        print("rate-limit: sleeping 5.0s cooldown before next job",
+              flush=True)
+        time.sleep(5)
 
 
 def _default_origin_url(source, origin_id):
@@ -1634,9 +2130,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Access-Control-Allow-Credentials", "true")
             self.send_header("Access-Control-Allow-Methods",
-                             "GET, POST, OPTIONS")
+                             "GET, POST, PUT, DELETE, OPTIONS")
             self.send_header("Access-Control-Allow-Headers",
-                             "Content-Type, Authorization")
+                             "Content-Type, Authorization, X-Lease-Id, "
+                             "X-Artifact-Sha256")
             self.send_header("Vary", "Origin")
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -1653,10 +2150,27 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def _reject_delegate_bearer(self, path):
+        """A delegate token is scoped to /api/delegate/* only.
+        Presented anywhere else -- enqueue, delete, library, even
+        public status -- it gets 401 (spec §3.1, test-asserted)."""
+        if path.startswith("/api/delegate/"):
+            return False
+        if _delegate_for_token(_bearer_token(self)) is not None:
+            self._json(401, {"error": "delegate token not valid here"})
+            return True
+        return False
+
     def _do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
+        if self._reject_delegate_bearer(path):
+            return
+        if path == "/api/delegates":
+            if not self._require_auth():
+                return
+            return self._list_delegates()
         if path == "/api/status":
             return self._status()
         if path == "/api/library.json":
@@ -1697,9 +2211,75 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def do_PUT(self):
+        try:
+            self._do_PUT()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            print("PUT error: %r" % e, flush=True)
+            try:
+                self._json(500, {"error": "internal error"})
+            except Exception:
+                pass
+
+    def _do_PUT(self):
+        path = urllib.parse.urlparse(self.path).path
+        m = re.fullmatch(r"/api/delegate/jobs/([^/]+)/artifact", path)
+        if m:
+            return self._delegate_upload(
+                urllib.parse.unquote(m.group(1)))
+        self.close_connection = True
+        self._json(404, {"error": "not found"})
+
+    def do_DELETE(self):
+        try:
+            path = urllib.parse.urlparse(self.path).path
+            if self._reject_delegate_bearer(path):
+                return
+            m = re.fullmatch(r"/api/delegates/([^/]+)", path)
+            if m:
+                if not self._require_auth():
+                    return
+                return self._revoke_delegate(
+                    urllib.parse.unquote(m.group(1)))
+            self._json(404, {"error": "not found"})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            print("DELETE error: %r" % e, flush=True)
+            try:
+                self._json(500, {"error": "internal error"})
+            except Exception:
+                pass
+
     def _do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if not path.startswith("/api/delegate/") and \
+                _delegate_for_token(_bearer_token(self)) is not None:
+            self._body()    # drain first, keep-alive hygiene
+            return self._json(401, {"error":
+                                    "delegate token not valid here"})
+        if path == "/api/delegates":
+            if not self._require_auth():
+                return
+            return self._create_delegate()
+        if path == "/api/delegate/hello":
+            return self._delegate_hello()
+        if path == "/api/delegate/heartbeat":
+            return self._delegate_heartbeat()
+        if path == "/api/delegate/claim":
+            return self._delegate_claim()
+        if path == "/api/delegate/lease/renew":
+            return self._delegate_renew()
+        m = re.fullmatch(r"/api/delegate/jobs/([^/]+)/(complete|fail)",
+                         path)
+        if m:
+            job_id = urllib.parse.unquote(m.group(1))
+            if m.group(2) == "complete":
+                return self._delegate_complete(job_id)
+            return self._delegate_fail(job_id)
         if path == "/api/login":
             return self._login()
         if path == "/api/enqueue":
@@ -1727,6 +2307,594 @@ class Handler(BaseHTTPRequestHandler):
         self._body()
         self._json(404, {"error": "not found"})
 
+    # -- delegates: operator management (1.4.0) ----------------------
+    def _create_delegate(self):
+        data = self._body()
+        name = str(data.get("name") or "").strip()
+        if not name or len(name) > 64:
+            return self._json(400, {"error": "missing or overlong name"})
+        sources = data.get("sources") or list(KNOWN_SOURCES)
+        if not isinstance(sources, list) or not sources or \
+                any(s not in KNOWN_SOURCES for s in sources):
+            return self._json(400, {"error": "bad sources"})
+        try:
+            concurrency = max(1, min(8, int(
+                data.get("concurrency") or
+                DELEGATE_SOURCE_CONCURRENCY)))
+        except (TypeError, ValueError):
+            return self._json(400, {"error": "bad concurrency"})
+        with state_lock:
+            if any(d.get("name") == name and not d.get("revoked")
+                   for d in delegates):
+                return self._json(409, {"error":
+                                        "delegate name already exists"})
+            token = secrets.token_urlsafe(32)
+            record = {
+                "delegate_id": "dlg_" + secrets.token_hex(6),
+                "name": name,
+                "token_hash": hashlib.sha256(
+                    token.encode()).hexdigest(),
+                "created_at": now_iso(), "last_seen_at": None,
+                "last_seen_epoch": None, "revoked": False,
+                "is_zero": False, "sources": sources,
+                "concurrency": concurrency, "hostname": None,
+                "version": None, "wall": {},
+            }
+            delegates.append(record)
+        save_delegates()
+        print("delegate: created %s (%s)" % (name,
+                                             record["delegate_id"]),
+              flush=True)
+        # token shown once, here; only its hash is stored.
+        self._json(201, {"delegate_id": record["delegate_id"],
+                         "token": token})
+
+    def _list_delegates(self):
+        with state_lock:
+            out = [{k: v for k, v in d.items() if k != "token_hash"}
+                   for d in delegates]
+        self._json(200, {"delegates": out})
+
+    def _revoke_delegate(self, delegate_id):
+        with state_lock:
+            _zero_delegate_locked()
+            record = _delegate_by_id_locked(delegate_id)
+            if record is None:
+                return self._json(404, {"error": "no such delegate"})
+            if record.get("is_zero"):
+                return self._json(400, {"error":
+                                        "delegate-zero cannot be revoked"})
+            record["revoked"] = True
+            record["revoked_at"] = now_iso()
+            name = record.get("name")
+        save_delegates()
+        # existing leases are left to expire (or complete/fail under
+        # the revoked token -- see _delegate_auth); new claims,
+        # hello and heartbeat get 401 from here on.
+        print("delegate: revoked %s (%s)" % (name, delegate_id),
+              flush=True)
+        self._json(200, {"ok": True, "delegate_id": delegate_id})
+
+    # -- delegates: protocol endpoints --------------------------------
+    def _delegate_auth(self, allow_revoked_lease=False):
+        """Authenticate a delegate bearer token. Returns the record
+        or None (401 already sent, body drained for json posts).
+        Revoked delegates: hello/heartbeat/claim are dead; with
+        allow_revoked_lease, renew/upload/complete/fail still work
+        for jobs already held, so an in-flight artifact can land
+        instead of expiring -- revocation stops new work, it does
+        not strand finished work."""
+        record = _delegate_for_token(_bearer_token(self))
+        if record is None or (record.get("revoked")
+                              and not allow_revoked_lease):
+            if self.command == "POST":
+                self._body()
+            else:
+                self.close_connection = True
+            self._json(401, {"error": "unauthorized delegate"})
+            return None
+        return record
+
+    def _touch_delegate(self, record):
+        now = time.time()
+        with state_lock:
+            record["last_seen_epoch"] = now
+            record["last_seen_at"] = _iso_from_epoch(now)
+
+    def _delegate_hello(self):
+        record = self._delegate_auth()
+        if record is None:
+            return
+        data = self._body()
+        version = str(data.get("version") or "0.0.0")
+        def _ver(v):
+            parts = []
+            for piece in v.split(".")[:3]:
+                try:
+                    parts.append(int(piece))
+                except ValueError:
+                    parts.append(0)
+            return tuple(parts + [0] * (3 - len(parts)))
+        if _ver(version) < _ver(MIN_DELEGATE_VERSION):
+            return self._json(426, {
+                "error": "delegate version %s below protocol floor %s; "
+                         "upgrade the delegate program"
+                         % (version, MIN_DELEGATE_VERSION),
+                "min_delegate_version": MIN_DELEGATE_VERSION})
+        sources = data.get("sources")
+        with state_lock:
+            if isinstance(sources, list) and sources and all(
+                    s in KNOWN_SOURCES for s in sources):
+                # hello narrows, never widens, the operator-granted
+                # sources: a delegate without suno credentials
+                # doesn't list suno, and cannot grant itself more.
+                granted = record.get("sources") or list(KNOWN_SOURCES)
+                record["sources"] = [s for s in sources
+                                     if s in granted] or granted
+            try:
+                concurrency = int(data.get("concurrency") or 0)
+            except (TypeError, ValueError):
+                concurrency = 0
+            if concurrency > 0:
+                # lower of operator cap and delegate self-cap wins
+                record["concurrency"] = max(1, min(
+                    int(record.get("concurrency") or concurrency),
+                    concurrency))
+            record["hostname"] = str(data.get("hostname") or "")[:128] \
+                or record.get("hostname")
+            record["version"] = version[:32]
+        self._touch_delegate(record)
+        save_delegates()
+        print("delegate: hello from %s (%s, v%s)" % (
+            record.get("name"), record.get("hostname"), version),
+            flush=True)
+        self._json(200, {"delegate_id": record["delegate_id"],
+                         "heartbeat_secs": HEARTBEAT_SECS,
+                         "lease_secs": LEASE_SECS,
+                         "min_delegate_version": MIN_DELEGATE_VERSION})
+
+    def _delegate_heartbeat(self):
+        record = self._delegate_auth()
+        if record is None:
+            return
+        data = self._body()
+        now = time.time()
+        with state_lock:
+            record["load"] = data.get("load")
+            record["disk_free_bytes"] = data.get("disk_free_bytes")
+            wall = data.get("wall")
+            if isinstance(wall, dict):
+                for source, reported in wall.items():
+                    if source not in KNOWN_SOURCES or \
+                            not isinstance(reported, dict):
+                        continue
+                    entry = record.setdefault("wall", {}).setdefault(
+                        source, _wall_entry())
+                    entry["reported_state"] = str(
+                        reported.get("state") or "")[:32] or None
+                    cooldown = _parse_iso(
+                        reported.get("cooldown_until"))
+                    entry["reported_cooldown_until"] = (
+                        cooldown.timestamp() if cooldown else 0.0)
+        self._touch_delegate(record)
+        save_delegates()
+        self._json(200, {"ok": True})
+
+    def _delegate_claim(self):
+        record = self._delegate_auth()
+        if record is None:
+            return
+        data = self._body()
+        try:
+            max_jobs = max(1, min(8, int(data.get("max_jobs") or 1)))
+        except (TypeError, ValueError):
+            max_jobs = 1
+        self._touch_delegate(record)
+        leases = claim_jobs(record["delegate_id"], max_jobs)
+        if leases is None:
+            return self._json(401, {"error": "unauthorized delegate"})
+        self._json(200, {"leases": leases})
+
+    def _leased_job(self, record, job_id, lease_id):
+        """(job, None) when this delegate holds a live lease on the
+        job, else (None, (code, error)). Expired leases are reset
+        to queued on sight. Caller does NOT hold state_lock."""
+        now = time.time()
+        with state_lock:
+            job = None
+            for j in queue:
+                if j["job_id"] == job_id:
+                    job = j
+                    break
+            if job is None:
+                return None, (404, "job not found")
+            if job.get("status") == "done":
+                return dict(job), None     # idempotency checks decide
+            if job.get("delegate_id") != record["delegate_id"] or \
+                    not lease_id or \
+                    not hmac.compare_digest(
+                        str(job.get("lease_id") or ""), str(lease_id)):
+                return None, (403, "job not leased to this delegate")
+            if (job.get("lease_expires_at") or 0) <= now:
+                _expire_leases_locked(now)
+                return None, (409, "lease expired")
+            return dict(job), None
+
+    def _delegate_renew(self):
+        record = self._delegate_auth(allow_revoked_lease=True)
+        if record is None:
+            return
+        data = self._body()
+        lease_id = data.get("lease_id")
+        now = time.time()
+        with state_lock:
+            job = None
+            for j in queue:
+                if j.get("lease_id") == lease_id and \
+                        j.get("delegate_id") == record["delegate_id"]:
+                    job = j
+                    break
+            if job is None:
+                return self._json(404, {"error": "no such lease"})
+            if (job.get("lease_expires_at") or 0) <= now:
+                _expire_leases_locked(now)
+                return self._json(409, {"error": "lease expired"})
+            job["lease_expires_at"] = now + LEASE_SECS
+        save_queue()
+        self._touch_delegate(record)
+        self._json(200, {"ok": True,
+                         "expires_at": _iso_from_epoch(now + LEASE_SECS)})
+
+    def _delegate_upload(self, job_id):
+        record = self._delegate_auth(allow_revoked_lease=True)
+        if record is None:
+            return
+        lease_id = self.headers.get("X-Lease-Id", "")
+        want_sha = (self.headers.get("X-Artifact-Sha256", "")
+                    .strip().lower())
+        staged_path, meta_path = _staged_paths(job_id)
+        if staged_path is None:
+            self.close_connection = True
+            return self._json(400, {"error": "bad job id"})
+        job, err = self._leased_job(record, job_id, lease_id)
+        if err is not None:
+            self.close_connection = True
+            return self._json(err[0], {"error": err[1]})
+        if job.get("status") == "done":
+            # idempotent re-upload of the artifact that completed
+            self.close_connection = True
+            if want_sha and want_sha == job.get("completed_sha"):
+                return self._json(200, {"ok": True,
+                                        "sha256": want_sha,
+                                        "status": "already_done"})
+            return self._json(409, {"error": "job already done"})
+        if not re.fullmatch(r"[0-9a-f]{64}", want_sha):
+            self.close_connection = True
+            return self._json(400, {"error": "bad X-Artifact-Sha256"})
+        try:
+            length = int(self.headers.get("Content-Length") or -1)
+        except ValueError:
+            length = -1
+        if length < 0:
+            self.close_connection = True
+            return self._json(411, {"error": "content-length required"})
+        if length > ARTIFACT_MAX_BYTES:
+            self.close_connection = True
+            return self._json(413, {"error": "artifact over 50mb cap"})
+        os.makedirs(STAGED_DIR, exist_ok=True)
+        tmp_path = staged_path + ".tmp-" + secrets.token_hex(6)
+        digest = hashlib.sha256()
+        received = 0
+        try:
+            with open(tmp_path, "wb") as f:
+                remaining = length
+                while remaining > 0:
+                    # stream, cap enforced while reading: a lying
+                    # content-length cannot buffer 50mb+ in ram or
+                    # fill the disk past the cap.
+                    chunk = self.rfile.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    received += len(chunk)
+                    if received > ARTIFACT_MAX_BYTES:
+                        raise ValueError("oversize")
+                    digest.update(chunk)
+                    f.write(chunk)
+                    remaining -= len(chunk)
+        except ValueError:
+            self.close_connection = True
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            return self._json(413, {"error": "artifact over 50mb cap"})
+        if received != length:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            return self._json(400, {"error": "truncated upload"})
+        sha = digest.hexdigest()
+        if sha != want_sha:
+            os.unlink(tmp_path)
+            return self._json(422, {"error": "sha256 mismatch"})
+        # idempotent per (job, sha): same bytes re-PUT after a
+        # network flake ack without rewriting the staged file.
+        existing = load_json(meta_path, {})
+        if existing.get("sha256") == sha and \
+                os.path.exists(staged_path):
+            os.unlink(tmp_path)
+            return self._json(200, {"ok": True, "bytes": received,
+                                    "sha256": sha})
+        duration = _probe_audio(tmp_path)
+        if duration is None:
+            os.unlink(tmp_path)
+            return self._json(422, {"error":
+                                    "artifact failed ffprobe verification"})
+        os.replace(tmp_path, staged_path)
+        save_json(meta_path, {"sha256": sha, "bytes": received,
+                              "duration": duration,
+                              "delegate_id": record["delegate_id"],
+                              "uploaded_at": now_iso()})
+        self._touch_delegate(record)
+        print("delegate: %s uploaded artifact for job %s (%d bytes)"
+              % (record.get("name"), job_id, received), flush=True)
+        self._json(200, {"ok": True, "bytes": received, "sha256": sha})
+
+    def _delegate_complete(self, job_id):
+        record = self._delegate_auth(allow_revoked_lease=True)
+        if record is None:
+            return
+        data = self._body()
+        lease_id = data.get("lease_id")
+        sha = str(data.get("sha256") or "").strip().lower()
+        job, err = self._leased_job(record, job_id, lease_id)
+        if err is not None:
+            return self._json(err[0], {"error": err[1]})
+        if job.get("status") == "done":
+            # complete is idempotent; first complete wins, a second
+            # delegate (or a retry) acks without double-registering.
+            if sha and sha == job.get("completed_sha"):
+                return self._json(200, {"ok": True, "status": "done",
+                                        "library_id": _library_id(
+                                            job["source"],
+                                            job["origin_id"])})
+            return self._json(200, {"ok": True,
+                                    "status": "already_done"})
+        staged_path, meta_path = _staged_paths(job_id)
+        meta = load_json(meta_path, {}) if meta_path else {}
+        if not sha or meta.get("sha256") != sha or \
+                not os.path.exists(staged_path or ""):
+            return self._json(409, {"error":
+                                    "no staged artifact for that sha; "
+                                    "upload first"})
+        metadata = data.get("metadata") or {}
+        if not isinstance(metadata, dict):
+            return self._json(400, {"error": "bad metadata"})
+        # delegate-supplied metadata is untrusted input: strings
+        # capped, duration range-checked against the ffprobe
+        # duration master measured at upload (±10%), filename
+        # derived master-side below, never from delegate strings.
+        def _s(key, cap):
+            return str(metadata.get(key) or "")[:cap]
+        title = _s("title", 300) or job.get("title") or job["origin_id"]
+        artist = _s("artist", 300)
+        album = _s("album", 300) or job.get("album") or ""
+        lyrics = _s("lyrics", 200000)
+        synced = _s("synced_lyrics", 200000)
+        try:
+            duration = int(metadata.get("duration") or 0) or None
+        except (TypeError, ValueError):
+            duration = None
+        probed = meta.get("duration")
+        if duration is not None and probed:
+            if abs(duration - probed) > max(2.0, probed * 0.10):
+                return self._json(422, {"error":
+                                        "metadata duration disagrees "
+                                        "with ffprobe"})
+        duration = duration or (int(probed) if probed else None)
+        cover_bytes = None
+        cover = data.get("cover")
+        if cover:
+            try:
+                cover_bytes = base64.b64decode(
+                    cover.get("bytes_base64") or "", validate=True)
+            except Exception:
+                return self._json(422, {"error": "bad cover base64"})
+            if len(cover_bytes) > COVER_MAX_BYTES or \
+                    not cover_bytes.startswith(b"\xff\xd8"):
+                return self._json(422, {"error":
+                                        "cover is not a jpeg under cap"})
+            cover_sha = str(cover.get("sha256") or "").lower()
+            if cover_sha and cover_sha != hashlib.sha256(
+                    cover_bytes).hexdigest():
+                return self._json(422, {"error": "cover sha256 mismatch"})
+        source = job["source"]
+        origin_id = job["origin_id"]
+        subdir = {"youtube": YT_DIR, "soundcloud": SC_DIR,
+                  "suno": SUNO_DIR}[source]
+        stem = sanitize("%s - %s [%s]" % (artist or "Unknown Artist",
+                                          title or origin_id,
+                                          origin_id))
+        os.makedirs(subdir, exist_ok=True)
+        mp3_path = os.path.join(subdir, stem + ".mp3")
+        if os.path.commonpath([mp3_path, subdir]) != subdir:
+            return self._json(400, {"error": "bad derived filename"})
+        lib_id = _library_id(source, origin_id)
+        now = time.time()
+        discarded = None
+        with state_lock:
+            # re-check under the lock: the world may have moved
+            # while metadata was validated.
+            live = None
+            for j in queue:
+                if j["job_id"] == job_id:
+                    live = j
+                    break
+            if live is None:
+                return self._json(404, {"error": "job not found"})
+            if live.get("status") == "done":
+                return self._json(200, {"ok": True,
+                                        "status": "already_done"})
+            if live.get("cancelled"):
+                queue[:] = [j for j in queue
+                            if j["job_id"] != job_id]
+                discarded = "cancelled"
+            else:
+                ledger_entry = _ledger_find_locked(source, origin_id)
+                deleted_at = _parse_iso(
+                    (ledger_entry or {}).get("deleted_at"))
+                claimed_epoch = live.get("claimed_epoch") or 0
+                if ledger_entry is not None and \
+                        ledger_entry.get("state") == "deleted" and \
+                        deleted_at is not None and \
+                        deleted_at.timestamp() > claimed_epoch:
+                    # tombstone newer than the claim wins: the
+                    # delete was deliberate, an in-flight download
+                    # does not undo it.
+                    discarded = "tombstoned"
+                elif any(e.get("id") == lib_id for e in library):
+                    discarded = "already_in_library"
+            if discarded:
+                if discarded != "cancelled":
+                    live["status"] = "done"
+                    live["finished_at"] = now_iso()
+                    live["discarded"] = discarded
+                    live["completed_sha"] = sha
+                for k in ("delegate_id", "lease_id",
+                          "lease_expires_at"):
+                    live.pop(k, None)
+            else:
+                # atomic registration: file move, library append,
+                # ledger flip and job-done under the state lock.
+                if os.path.exists(mp3_path):
+                    os.unlink(staged_path)
+                else:
+                    shutil.move(staged_path, mp3_path)
+                os.chmod(mp3_path, 0o644)
+                cover_url = None
+                if cover_bytes:
+                    jpg_path = os.path.join(subdir, stem + ".jpg")
+                    with open(jpg_path, "wb") as f:
+                        f.write(cover_bytes)
+                    os.chmod(jpg_path, 0o644)
+                    prefix = {"youtube": "/youtube/",
+                              "soundcloud": "/soundcloud/",
+                              "suno": "/suno-added/"}[source]
+                    cover_url = AUDIO_HOST + prefix + \
+                        urllib.parse.quote(os.path.basename(jpg_path))
+                entry = {
+                    "id": lib_id, "title": title, "artist": artist,
+                    "album": album, "duration": duration,
+                    "audio_url": AUDIO_HOST + {
+                        "youtube": "/youtube/",
+                        "soundcloud": "/soundcloud/",
+                        "suno": "/suno-added/"}[source] +
+                        urllib.parse.quote(os.path.basename(mp3_path)),
+                    "cover_url": cover_url, "added_at": now_iso(),
+                    "origin_url": job.get("origin_url") or
+                        _default_origin_url(source, origin_id),
+                    "source": source, "lyrics": lyrics,
+                    "synced_lyrics": synced,
+                }
+                library.append(entry)
+                _ledger_record_present_locked(entry)
+                live["status"] = "done"
+                live["finished_at"] = now_iso()
+                live["completed_sha"] = sha
+                for k in ("delegate_id", "lease_id",
+                          "lease_expires_at"):
+                    live.pop(k, None)
+        # staged bytes are consumed or discarded either way
+        for path in (staged_path, meta_path):
+            try:
+                if path and os.path.exists(path):
+                    os.unlink(path)
+            except OSError:
+                pass
+        save_queue()
+        if not discarded:
+            save_library()
+            save_ledger()
+        record_delegate_outcome(record["delegate_id"], source,
+                                success=True, now=now)
+        self._touch_delegate(record)
+        print("delegate: %s completed job %s (%s)%s" % (
+            record.get("name"), job_id, lib_id,
+            " discarded=" + discarded if discarded else ""),
+            flush=True)
+        if discarded == "already_in_library":
+            return self._json(200, {"ok": True,
+                                    "status": "already_done",
+                                    "library_id": lib_id})
+        body = {"ok": True, "status": "done", "library_id": lib_id}
+        if discarded:
+            body["discarded"] = discarded
+        self._json(200, body)
+
+    def _delegate_fail(self, job_id):
+        record = self._delegate_auth(allow_revoked_lease=True)
+        if record is None:
+            return
+        data = self._body()
+        job, err = self._leased_job(record, job_id,
+                                    data.get("lease_id"))
+        if err is not None:
+            return self._json(err[0], {"error": err[1]})
+        if job.get("status") == "done":
+            return self._json(200, {"ok": True,
+                                    "status": "already_done"})
+        error = str(data.get("error") or "delegate reported failure")
+        # master re-derives the wall signature for youtube instead
+        # of trusting the flag alone; the delegate's flag counts for
+        # other sources (their walls have other signatures).
+        wall = bool(data.get("wall_signature")) and (
+            job["source"] != "youtube" or _is_youtube_wall(error))
+        attempts = int(job.get("attempt") or 0)
+        with state_lock:
+            live = None
+            for j in queue:
+                if j["job_id"] == job_id:
+                    live = j
+                    break
+            if live is None:
+                return self._json(404, {"error": "job not found"})
+            if live.get("cancelled"):
+                queue[:] = [j for j in queue if j["job_id"] != job_id]
+                disposition = "cancelled"
+            elif wall:
+                live.update(status="queued", error=error[:300],
+                            finished_at=None)
+                disposition = "requeued"
+            elif attempts + 1 >= MAX_JOB_ATTEMPTS:
+                live.update(status="failed", error=error[:300],
+                            finished_at=now_iso(),
+                            attempt=attempts + 1)
+                disposition = "failed"
+            else:
+                live.update(status="queued", error=error[:300],
+                            finished_at=None, attempt=attempts + 1)
+                disposition = "requeued"
+            if disposition != "cancelled":
+                for k in ("delegate_id", "lease_id",
+                          "lease_expires_at"):
+                    live.pop(k, None)
+        staged_path, meta_path = _staged_paths(job_id)
+        for path in (staged_path, meta_path):
+            try:
+                if path and os.path.exists(path):
+                    os.unlink(path)
+            except OSError:
+                pass
+        save_queue()
+        record_delegate_outcome(record["delegate_id"], job["source"],
+                                success=False, wall=wall)
+        self._touch_delegate(record)
+        print("delegate: %s failed job %s (%s, wall=%s): %s" % (
+            record.get("name"), job_id, disposition, wall,
+            error[:200]), flush=True)
+        self._json(200, {"ok": True, "disposition": disposition})
+
     def _status(self):
         usage = shutil.disk_usage(AUDIO_ROOT)
         with state_lock:
@@ -1741,6 +2909,7 @@ class Handler(BaseHTTPRequestHandler):
                     counts["done"] += 1
                 elif s == "failed":
                     counts["failed"] += 1
+            delegate_status = _delegate_status_locked(time.time())
         self._json(200, {
             "version": VERSION,
             "max_workers": MAX_WORKERS,
@@ -1749,6 +2918,7 @@ class Handler(BaseHTTPRequestHandler):
                      "music_audio_bytes": music_audio_bytes()},
             "queue": counts,
             "youtube_wall": _yt_breaker_status(),
+            "delegates": delegate_status,
         })
 
     def _login(self):
@@ -1976,7 +3146,7 @@ class Handler(BaseHTTPRequestHandler):
                     # (additive, optional); playlist expansion
                     # stamps the playlist/album name on every job.
                     "album": e.get("album") or album_name,
-                    "status": "queued", "error": None,
+                    "status": "queued", "error": None, "attempt": 0,
                     "added_at": now_iso(), "finished_at": None,
                     "tag_source": None,
                 })
@@ -2011,7 +3181,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(404, {"error": "job not found"})
         if found.get("status") != "failed":
             return self._json(400, {"error": "only failed jobs can be retried"})
-        set_job(job_id, status="queued", error=None, finished_at=None)
+        set_job(job_id, status="queued", error=None, finished_at=None,
+                attempt=0)
         self._json(200, {"ok": True})
 
     def _entry_file(self, url):
@@ -2159,6 +3330,7 @@ def main():
     os.makedirs(SC_DIR, exist_ok=True)
     os.makedirs(SUNO_DIR, exist_ok=True)
     os.makedirs(TMP_DIR, exist_ok=True)
+    os.makedirs(STAGED_DIR, exist_ok=True)
     load_state()
     for _ in range(MAX_WORKERS):
         threading.Thread(target=worker_loop, daemon=True).start()

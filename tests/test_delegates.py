@@ -1,0 +1,577 @@
+#!/usr/bin/env python3
+"""delegate protocol contract tests (retention-pond 1.4.0).
+
+Spec: retention-pond-playlists/delegate-vs-p2p-sketch.md §3.
+In-process http server on an ephemeral port, temp state dirs, a
+real ffmpeg-generated mp3 for artifact upload/ffprobe. No network
+beyond loopback.
+
+Run:  python3 tests/test_delegates.py
+"""
+import hashlib
+import http.client
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import ThreadingHTTPServer
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO)
+import app
+
+OP = "operator-test-token"
+WALL_ERROR = ("download failed: ERROR: [youtube] x: Requested format "
+              "is not available | WARNING: Unable to download API "
+              "page: HTTP Error 403: Forbidden")
+
+
+class DelegateContractTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="pond-delegate-test-")
+        cls.mp3 = os.path.join(cls.tmp, "tone.mp3")
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
+             "sine=frequency=440:duration=2", "-codec:a",
+             "libmp3lame", "-b:a", "192k", cls.mp3], check=True)
+        with open(cls.mp3, "rb") as f:
+            cls.mp3_bytes = f.read()
+        cls.mp3_sha = hashlib.sha256(cls.mp3_bytes).hexdigest()
+        # point every state path at the temp dir
+        app.QUEUE_FILE = os.path.join(cls.tmp, "queue.json")
+        app.LIBRARY_FILE = os.path.join(cls.tmp, "library.json")
+        app.HISTORY_FILE = os.path.join(cls.tmp, "history.json")
+        app.LEDGER_FILE = os.path.join(cls.tmp, "ledger.json")
+        app.DELEGATES_FILE = os.path.join(cls.tmp, "delegates.json")
+        app.STAGED_DIR = os.path.join(cls.tmp, "staged")
+        app.TMP_DIR = os.path.join(cls.tmp, "tmp")
+        app.AUDIO_ROOT = os.path.join(cls.tmp, "audio")
+        app.YT_DIR = os.path.join(app.AUDIO_ROOT, "youtube")
+        app.SC_DIR = os.path.join(app.AUDIO_ROOT, "soundcloud")
+        app.SUNO_DIR = os.path.join(app.AUDIO_ROOT, "suno-added")
+        for d in (app.STAGED_DIR, app.YT_DIR, app.SC_DIR,
+                  app.SUNO_DIR):
+            os.makedirs(d, exist_ok=True)
+        app.POND_MACHINE_TOKEN = OP
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        cls.port = cls.srv.server_address[1]
+        threading.Thread(target=cls.srv.serve_forever,
+                         daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def setUp(self):
+        with app.state_lock:
+            app.queue = []
+            app.library = []
+            app.history = []
+            app.ledger = []
+            app.delegates = []
+            app._yt_breaker.update(streak=0, open_until=0.0,
+                                   pause=app.YT_WALL_PAUSE_START,
+                                   probing=False)
+        for name in os.listdir(app.STAGED_DIR):
+            os.unlink(os.path.join(app.STAGED_DIR, name))
+        for d in (app.YT_DIR, app.SC_DIR):
+            for name in os.listdir(d):
+                os.unlink(os.path.join(d, name))
+
+    # -- helpers ------------------------------------------------------
+    def req(self, method, path, token=None, body=None, headers=None,
+            raw=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port,
+                                          timeout=10)
+        hdrs = dict(headers or {})
+        if token:
+            hdrs["Authorization"] = "Bearer " + token
+        payload = raw
+        if body is not None:
+            payload = json.dumps(body).encode()
+            hdrs["Content-Type"] = "application/json"
+        conn.request(method, path, body=payload, headers=hdrs)
+        resp = conn.getresponse()
+        data = resp.read()
+        conn.close()
+        try:
+            parsed = json.loads(data.decode() or "{}")
+        except Exception:
+            parsed = {}
+        return resp.status, parsed
+
+    def make_delegate(self, name="cloudzy", **kw):
+        body = {"name": name}
+        body.update(kw)
+        status, data = self.req("POST", "/api/delegates", token=OP,
+                                body=body)
+        self.assertEqual(status, 201, data)
+        return data["delegate_id"], data["token"]
+
+    def add_job(self, origin_id="vid1", source="youtube", title="t"):
+        job = {"job_id": "job-%s" % origin_id, "source": source,
+               "origin_id": origin_id, "title": title,
+               "origin_url": app._default_origin_url(source, origin_id),
+               "album": "", "status": "queued", "error": None,
+               "attempt": 0, "added_at": app.now_iso(),
+               "finished_at": None, "tag_source": None}
+        with app.state_lock:
+            app.queue.append(job)
+        return job
+
+    def claim(self, token, max_jobs=2):
+        status, data = self.req("POST", "/api/delegate/claim",
+                                token=token, body={"max_jobs": max_jobs})
+        self.assertEqual(status, 200, data)
+        return data["leases"]
+
+    def clear_pacing(self):
+        with app.state_lock:
+            for d in app.delegates:
+                for entry in (d.get("wall") or {}).values():
+                    entry["next_claim_at"] = 0.0
+
+    def upload(self, token, lease, sha=None, raw=None):
+        return self.req(
+            "PUT", "/api/delegate/jobs/%s/artifact" % lease["job_id"],
+            token=token, raw=self.mp3_bytes if raw is None else raw,
+            headers={"X-Lease-Id": lease["lease_id"],
+                     "X-Artifact-Sha256": sha or self.mp3_sha,
+                     "Content-Type": "audio/mpeg"})
+
+    def complete(self, token, lease, **meta):
+        metadata = {"title": "song", "artist": "artist", "album": "",
+                    "duration": 2, "lyrics": "", "synced_lyrics": ""}
+        metadata.update(meta)
+        return self.req(
+            "POST", "/api/delegate/jobs/%s/complete" % lease["job_id"],
+            token=token,
+            body={"lease_id": lease["lease_id"],
+                  "sha256": self.mp3_sha, "metadata": metadata,
+                  "cover": None})
+
+    # -- operator management + scope ----------------------------------
+    def test_create_shows_token_once_hash_stored(self):
+        status, _ = self.req("POST", "/api/delegates",
+                             body={"name": "x"})
+        self.assertEqual(status, 401)
+        delegate_id, token = self.make_delegate()
+        with app.state_lock:
+            record = app._delegate_by_id_locked(delegate_id)
+            self.assertNotEqual(record["token_hash"], token)
+            self.assertEqual(
+                record["token_hash"],
+                hashlib.sha256(token.encode()).hexdigest())
+        status, data = self.req("GET", "/api/delegates", token=OP)
+        self.assertEqual(status, 200)
+        self.assertTrue(all("token_hash" not in d
+                            for d in data["delegates"]))
+        status, _ = self.req("POST", "/api/delegates", token=OP,
+                             body={"name": "cloudzy"})
+        self.assertEqual(status, 409)
+
+    def test_delegate_token_rejected_on_operator_surfaces(self):
+        _, token = self.make_delegate()
+        for method, path, body in (
+                ("POST", "/api/enqueue", {"source": "youtube",
+                                          "id": "x"}),
+                ("POST", "/api/delete", {"id": "yt:x"}),
+                ("POST", "/api/retry", {"job_id": "x"}),
+                ("POST", "/api/cancel", {"job_id": "x"}),
+                ("POST", "/api/clear-done", {}),
+                ("POST", "/api/delegates", {"name": "evil"}),
+                ("GET", "/api/library.json", None),
+                ("GET", "/api/queue", None),
+                ("GET", "/api/history", None),
+                ("GET", "/api/status", None),
+                ("GET", "/api/delegates", None),
+                ("DELETE", "/api/delegates/dlg_zero", None)):
+            status, _ = self.req(method, path, token=token, body=body)
+            self.assertEqual(status, 401, (method, path))
+
+    def test_hello_version_floor_and_heartbeat_wall(self):
+        _, token = self.make_delegate()
+        status, data = self.req("POST", "/api/delegate/hello",
+                                token=token,
+                                body={"version": "0.9.0",
+                                      "sources": ["youtube"],
+                                      "concurrency": 1,
+                                      "hostname": "cloudzy"})
+        self.assertEqual(status, 426)
+        self.assertEqual(data["min_delegate_version"], "1.0.0")
+        status, data = self.req("POST", "/api/delegate/hello",
+                                token=token,
+                                body={"version": "1.0.0",
+                                      "sources": ["youtube",
+                                                  "soundcloud"],
+                                      "concurrency": 1,
+                                      "hostname": "cloudzy"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["lease_secs"], 600)
+        self.assertEqual(data["heartbeat_secs"], 30)
+        # delegate reports youtube walled: claim must skip youtube
+        self.add_job("vid1", "youtube")
+        self.add_job("sc1", "soundcloud")
+        cooldown = app._iso_from_epoch(time.time() + 1800)
+        status, _ = self.req(
+            "POST", "/api/delegate/heartbeat", token=token,
+            body={"load": 0, "disk_free_bytes": 123,
+                  "wall": {"youtube": {"state": "walled", "streak": 5,
+                                       "cooldown_until": cooldown}}})
+        self.assertEqual(status, 200)
+        leases = self.claim(token)
+        self.assertEqual([l["source"] for l in leases], ["soundcloud"])
+
+    # -- claim / lease --------------------------------------------------
+    def test_claim_lease_renew_expiry(self):
+        _, token_a = self.make_delegate("a")
+        _, token_b = self.make_delegate("b")
+        self.add_job("vid1")
+        leases = self.claim(token_a)
+        self.assertEqual(len(leases), 1)
+        lease = leases[0]
+        self.assertEqual(lease["attempt"], 1)
+        self.assertEqual(lease["origin_id"], "vid1")
+        # claimed job is not claimable by another delegate
+        self.assertEqual(self.claim(token_b), [])
+        # renew by holder works, by other delegate does not
+        status, data = self.req("POST", "/api/delegate/lease/renew",
+                                token=token_b,
+                                body={"lease_id": lease["lease_id"]})
+        self.assertEqual(status, 404)
+        status, data = self.req("POST", "/api/delegate/lease/renew",
+                                token=token_a,
+                                body={"lease_id": lease["lease_id"]})
+        self.assertEqual(status, 200, data)
+        # lease expiry returns job to queue, attempt unchanged
+        with app.state_lock:
+            for j in app.queue:
+                j["lease_expires_at"] = time.time() - 1
+        leases_b = self.claim(token_b)
+        self.assertEqual(len(leases_b), 1)
+        self.assertEqual(leases_b[0]["attempt"], 1)
+        # stale holder can no longer upload
+        status, _ = self.upload(token_a, lease)
+        self.assertEqual(status, 403)
+
+    def test_pacing_caps_and_cooldown(self):
+        _, token = self.make_delegate(concurrency=1)
+        self.add_job("vid1")
+        self.add_job("vid2")
+        leases = self.claim(token, max_jobs=2)
+        self.assertEqual(len(leases), 1)      # concurrency cap wins
+        # ordinary fail -> pacing cooldown blocks immediate reclaim
+        status, data = self.req(
+            "POST", "/api/delegate/jobs/%s/fail" % leases[0]["job_id"],
+            token=token, body={"lease_id": leases[0]["lease_id"],
+                               "error": "private video",
+                               "wall_signature": False})
+        self.assertEqual(data["disposition"], "requeued")
+        self.assertEqual(self.claim(token), [])
+        self.clear_pacing()
+        self.assertEqual(len(self.claim(token)), 1)
+
+    # -- artifact upload + complete ------------------------------------
+    def test_upload_complete_happy_and_idempotent(self):
+        _, token = self.make_delegate()
+        _, token_b = self.make_delegate("b")
+        self.add_job("vid1")
+        lease = self.claim(token)[0]
+        status, data = self.complete(token, lease)
+        self.assertEqual(status, 409)          # upload first
+        status, data = self.upload(token, lease)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["sha256"], self.mp3_sha)
+        status, data = self.upload(token, lease)   # idempotent re-PUT
+        self.assertEqual(status, 200, data)
+        status, data = self.complete(token, lease)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["status"], "done")
+        self.assertEqual(data["library_id"], "yt:vid1")
+        with app.state_lock:
+            self.assertEqual(len(app.library), 1)
+            entry = app.library[0]
+            self.assertEqual(entry["title"], "song")
+            ledger = app._ledger_find_locked("youtube", "vid1")
+            self.assertEqual(ledger["state"], "present")
+            job = app.queue[0]
+            self.assertEqual(job["status"], "done")
+        self.assertTrue(os.listdir(app.YT_DIR))
+        self.assertEqual(os.listdir(app.STAGED_DIR), [])
+        # complete retry acks without double-registering
+        status, data = self.complete(token, lease)
+        self.assertEqual(data["status"], "done")
+        with app.state_lock:
+            self.assertEqual(len(app.library), 1)
+        # another delegate completing the same job: already_done
+        status, data = self.req(
+            "POST", "/api/delegate/jobs/%s/complete" % lease["job_id"],
+            token=token_b,
+            body={"lease_id": "whatever", "sha256": "0" * 64,
+                  "metadata": {}, "cover": None})
+        self.assertEqual(data["status"], "already_done")
+
+    def test_upload_rejections(self):
+        _, token = self.make_delegate()
+        self.add_job("vid1")
+        lease = self.claim(token)[0]
+        status, _ = self.upload(token, lease, sha="0" * 64)
+        self.assertEqual(status, 422)          # sha mismatch
+        garbage = b"not audio at all" * 100
+        status, _ = self.upload(
+            token, lease, raw=garbage,
+            sha=hashlib.sha256(garbage).hexdigest())
+        self.assertEqual(status, 422)          # ffprobe rejects
+        # oversize: declared content-length over cap, rejected
+        # before the body is read (raw socket, body never sent)
+        sock = socket.create_connection(("127.0.0.1", self.port),
+                                        timeout=10)
+        sock.sendall((
+            "PUT /api/delegate/jobs/%s/artifact HTTP/1.1\r\n"
+            "Host: x\r\nAuthorization: Bearer %s\r\n"
+            "X-Lease-Id: %s\r\nX-Artifact-Sha256: %s\r\n"
+            "Content-Length: %d\r\n\r\n" % (
+                lease["job_id"], token, lease["lease_id"],
+                self.mp3_sha, app.ARTIFACT_MAX_BYTES + 1)).encode())
+        response = sock.recv(4096).decode(errors="replace")
+        sock.close()
+        self.assertIn("413", response.splitlines()[0])
+        # job still leased and completable after rejections
+        status, _ = self.upload(token, lease)
+        self.assertEqual(status, 200)
+        # metadata duration wildly off ffprobe -> 422
+        status, _ = self.complete(token, lease, duration=9999)
+        self.assertEqual(status, 422)
+        # traversal-flavoured metadata stays inside the audio dir
+        status, data = self.complete(token, lease,
+                                     title="../../etc/passwd",
+                                     artist="../evil")
+        self.assertEqual(status, 200, data)
+        for name in os.listdir(app.YT_DIR):
+            self.assertNotIn("/", name)
+            self.assertTrue(name.endswith("[vid1].mp3"))
+
+    def test_cover_validation(self):
+        _, token = self.make_delegate()
+        self.add_job("vid1")
+        lease = self.claim(token)[0]
+        self.upload(token, lease)
+        import base64
+        bad = base64.b64encode(b"not a jpeg").decode()
+        status, _ = self.req(
+            "POST", "/api/delegate/jobs/%s/complete" % lease["job_id"],
+            token=token,
+            body={"lease_id": lease["lease_id"],
+                  "sha256": self.mp3_sha,
+                  "metadata": {"title": "s", "artist": "a",
+                               "duration": 2},
+                  "cover": {"sha256": hashlib.sha256(
+                      b"not a jpeg").hexdigest(),
+                      "bytes_base64": bad}})
+        self.assertEqual(status, 422)
+        jpeg = b"\xff\xd8\xff\xe0" + b"\x00" * 100 + b"\xff\xd9"
+        status, data = self.req(
+            "POST", "/api/delegate/jobs/%s/complete" % lease["job_id"],
+            token=token,
+            body={"lease_id": lease["lease_id"],
+                  "sha256": self.mp3_sha,
+                  "metadata": {"title": "s", "artist": "a",
+                               "duration": 2},
+                  "cover": {"sha256": hashlib.sha256(
+                      jpeg).hexdigest(),
+                      "bytes_base64": base64.b64encode(
+                          jpeg).decode()}})
+        self.assertEqual(status, 200, data)
+        with app.state_lock:
+            self.assertTrue(app.library[0]["cover_url"]
+                            .endswith(".jpg"))
+
+    def test_tombstone_newer_than_claim_wins(self):
+        _, token = self.make_delegate()
+        self.add_job("vid1")
+        lease = self.claim(token)[0]
+        with app.state_lock:
+            app._ledger_upsert_locked(
+                "youtube", "vid1", title="song",
+                deleted_at=app._iso_from_epoch(time.time() + 60),
+                state="deleted")
+        self.upload(token, lease)
+        status, data = self.complete(token, lease)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["discarded"], "tombstoned")
+        with app.state_lock:
+            self.assertEqual(app.library, [])
+            self.assertEqual(
+                app._ledger_find_locked("youtube", "vid1")["state"],
+                "deleted")
+        self.assertEqual(os.listdir(app.STAGED_DIR), [])
+        self.assertEqual(os.listdir(app.YT_DIR), [])
+
+    def test_tombstone_older_than_claim_registers(self):
+        # explicit redownload claimed after the delete: registers and
+        # flips the tombstone back to present on completion.
+        _, token = self.make_delegate()
+        with app.state_lock:
+            app._ledger_upsert_locked(
+                "youtube", "vid1", title="song",
+                deleted_at=app._iso_from_epoch(time.time() - 3600),
+                state="deleted")
+        self.add_job("vid1")
+        lease = self.claim(token)[0]
+        self.upload(token, lease)
+        status, data = self.complete(token, lease)
+        self.assertEqual(data["status"], "done")
+        self.assertNotIn("discarded", data)
+        with app.state_lock:
+            self.assertEqual(
+                app._ledger_find_locked("youtube", "vid1")["state"],
+                "present")
+
+    # -- failure semantics ----------------------------------------------
+    def test_wall_fail_requeues_without_attempt_and_trips_breaker(self):
+        _, token = self.make_delegate()
+        for i in range(app.YT_WALL_THRESHOLD):
+            self.add_job("vid%d" % i)
+        self.add_job("sc1", "soundcloud")
+        for i in range(app.YT_WALL_THRESHOLD):
+            self.clear_pacing()
+            lease = self.claim(token, max_jobs=1)[0]
+            status, data = self.req(
+                "POST", "/api/delegate/jobs/%s/fail" % lease["job_id"],
+                token=token,
+                body={"lease_id": lease["lease_id"],
+                      "error": WALL_ERROR, "wall_signature": True})
+            self.assertEqual(data["disposition"], "requeued")
+            with app.state_lock:
+                job = [j for j in app.queue
+                       if j["job_id"] == lease["job_id"]][0]
+                self.assertEqual(job["status"], "queued")
+                self.assertEqual(job.get("attempt") or 0, 0)
+        # breaker open: youtube not offered, soundcloud still flows
+        self.clear_pacing()
+        leases = self.claim(token, max_jobs=2)
+        self.assertEqual([l["source"] for l in leases], ["soundcloud"])
+        status, data = self.req("GET", "/api/status")
+        wall = {d["name"]: d for d in data["delegates"]}
+        self.assertEqual(wall["cloudzy"]["wall"]["youtube"]["state"],
+                         "walled")
+        self.assertIsNotNone(
+            wall["cloudzy"]["wall"]["youtube"]["cooldown_until"])
+
+    def test_ordinary_fail_attempt_cap(self):
+        _, token = self.make_delegate()
+        self.add_job("vid1")
+        for expected in ("requeued", "requeued", "failed"):
+            self.clear_pacing()
+            lease = self.claim(token, max_jobs=1)[0]
+            status, data = self.req(
+                "POST", "/api/delegate/jobs/%s/fail" % lease["job_id"],
+                token=token,
+                body={"lease_id": lease["lease_id"],
+                      "error": "private video",
+                      "wall_signature": False})
+            self.assertEqual(data["disposition"], expected)
+        with app.state_lock:
+            self.assertEqual(app.queue[0]["status"], "failed")
+            self.assertEqual(app.queue[0]["attempt"], 3)
+        # ui retry resets attempts
+        status, _ = self.req("POST", "/api/retry", token=OP,
+                             body={"job_id": "job-vid1"})
+        self.assertEqual(status, 200)
+        with app.state_lock:
+            self.assertEqual(app.queue[0]["attempt"], 0)
+            self.assertEqual(app.queue[0]["status"], "queued")
+
+    def test_wall_flag_not_trusted_for_youtube(self):
+        # delegate claims wall but error has no wall signature:
+        # master re-derives and counts it ordinary.
+        _, token = self.make_delegate()
+        self.add_job("vid1")
+        lease = self.claim(token)[0]
+        status, data = self.req(
+            "POST", "/api/delegate/jobs/%s/fail" % lease["job_id"],
+            token=token, body={"lease_id": lease["lease_id"],
+                               "error": "private video",
+                               "wall_signature": True})
+        self.assertEqual(data["disposition"], "requeued")
+        with app.state_lock:
+            self.assertEqual(app.queue[0]["attempt"], 1)
+
+    # -- revocation / delegate-zero / status -----------------------------
+    def test_revoke_stops_claims_inflight_completes(self):
+        delegate_id, token = self.make_delegate()
+        self.add_job("vid1")
+        lease = self.claim(token)[0]
+        status, _ = self.req("DELETE",
+                             "/api/delegates/" + delegate_id, token=OP)
+        self.assertEqual(status, 200)
+        status, _ = self.req("POST", "/api/delegate/claim",
+                             token=token, body={"max_jobs": 1})
+        self.assertEqual(status, 401)
+        status, _ = self.req("POST", "/api/delegate/hello",
+                             token=token, body={"version": "1.0.0"})
+        self.assertEqual(status, 401)
+        # in-flight held job can still land its artifact
+        status, _ = self.upload(token, lease)
+        self.assertEqual(status, 200)
+        status, data = self.complete(token, lease)
+        self.assertEqual(data["status"], "done")
+        # delegate-zero is not revocable
+        status, _ = self.req("DELETE", "/api/delegates/dlg_zero",
+                             token=OP)
+        self.assertEqual(status, 400)
+
+    def test_delegate_zero_same_claim_path_and_breaker(self):
+        self.add_job("vid1")
+        self.add_job("sc1", "soundcloud")
+        leases = app.claim_jobs(app.ZERO_DELEGATE_ID, 2)
+        self.assertEqual(len(leases), 2)
+        # youtube breaker open: zero gets no youtube, other sources ok
+        with app.state_lock:
+            app.queue = [j for j in app.queue
+                         if j["status"] == "queued"]
+            app._yt_breaker.update(streak=app.YT_WALL_THRESHOLD,
+                                   open_until=time.time() + 1800,
+                                   probing=False)
+        self.add_job("vid2")
+        self.add_job("sc2", "soundcloud")
+        leases = app.claim_jobs(app.ZERO_DELEGATE_ID, 2)
+        self.assertEqual([l["source"] for l in leases], ["soundcloud"])
+        # success resets the breaker
+        app.record_delegate_outcome(app.ZERO_DELEGATE_ID, "youtube",
+                                    success=True)
+        status = app._yt_breaker_status()
+        self.assertFalse(status["open"])
+        self.assertEqual(status["wall_streak"], 0)
+
+    def test_status_delegates_shape(self):
+        _, token = self.make_delegate()
+        self.req("POST", "/api/delegate/hello", token=token,
+                 body={"version": "1.0.0",
+                       "sources": ["youtube", "soundcloud"],
+                       "concurrency": 2, "hostname": "cloudzy"})
+        self.add_job("vid1")
+        self.claim(token, max_jobs=1)
+        status, data = self.req("GET", "/api/status")
+        self.assertEqual(status, 200)
+        by_name = {d["name"]: d for d in data["delegates"]}
+        self.assertIn("master", by_name)
+        self.assertTrue(by_name["master"]["is_zero"])
+        self.assertTrue(by_name["master"]["online"])
+        cloudzy = by_name["cloudzy"]
+        self.assertTrue(cloudzy["online"])
+        self.assertEqual(cloudzy["active_leases"], 1)
+        self.assertEqual(cloudzy["wall"]["youtube"]["state"],
+                         "healthy")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -221,7 +221,7 @@ class DeleteCancelTest(unittest.TestCase):
     # -- tests
     def test_a_status_reports_1_2_0(self):
         _, body = self._get("/api/status", auth=False)
-        self.assertEqual(json.loads(body).get("version"), "1.3.1")
+        self.assertEqual(json.loads(body).get("version"), "1.4.0")
 
     def test_b_delete_removes_entry_and_files(self):
         yt_dir = os.path.join(self.audio, "youtube")
@@ -271,10 +271,14 @@ class DeleteCancelTest(unittest.TestCase):
         # job stays queued; cancel it, then cancel the blockers and
         # watch the workers abandon them with no partial file left.
         blockers = []
-        for i in (1, 2, 3):
+        # 1.4.0 pacing caps delegate-zero at 2 concurrent youtube
+        # jobs, so the third blocker is soundcloud: all 3 workers
+        # busy is the property under test, not the source mix.
+        for i, source in ((1, "youtube"), (2, "youtube"),
+                          (3, "soundcloud")):
             status, _, body = self._post(
                 "/api/enqueue",
-                {"source": "youtube", "id": "blk%d" % i,
+                {"source": source, "id": "blk%d" % i,
                  "title": "Blocker %d" % i})
             self.assertEqual(status, 200, body)
         self._wait_until(

@@ -181,7 +181,7 @@ class HistoryTest(unittest.TestCase):
     # -- tests
     def test_a_status_reports_1_2_0(self):
         _, body = self._get("/api/status", auth=False)
-        self.assertEqual(json.loads(body).get("version"), "1.3.1")
+        self.assertEqual(json.loads(body).get("version"), "1.4.0")
 
     def test_b_sweep_moves_old_done_only(self):
         # the first queue read runs the sweep.
