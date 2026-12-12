@@ -1,7 +1,10 @@
 // assets/add.js — the /add page: one omni-box (type to search youtube
 // + soundcloud, or paste a link to download it — suno is link-only),
 // queue downloads on the tunes-add service (EC2), watch the download
-// queue, live disk space. the service url comes from the page's
+// queue, live disk space, and one status line per download delegate
+// (master + remotes: online/offline, per-source wall state, active
+// leases — the 2am "is anything downloading, and if not why" answer).
+// the service url comes from the page's
 // data-service attribute (baked by build.py from ADD_SERVICE_URL). auth is a
 // passcode session cookie from the service (/api/login) — the page
 // prompts once and stays logged in on this device. nothing here touches
@@ -76,6 +79,15 @@
     skippedEl.id = 'add-skipped-deleted';
     statusEl.parentNode.insertBefore(skippedEl, statusEl.nextSibling);
   }
+  // delegate status lines render here, right under the disk meter.
+  // same deal as skippedEl: the fragment carries the container, build
+  // it if an older embed's markup predates it.
+  var delegatesEl = document.getElementById('add-delegates');
+  if (!delegatesEl && diskEl && diskEl.parentNode) {
+    delegatesEl = document.createElement('div');
+    delegatesEl.id = 'add-delegates';
+    diskEl.parentNode.insertBefore(delegatesEl, diskEl.nextSibling);
+  }
 
   var authed = false;
   var queueTimer = null;
@@ -97,10 +109,77 @@
     return fetch(SERVICE + path, opts);
   }
 
-  // ---- disk (public endpoint, no auth needed) ---------------------------
+  // ---- disk + delegates (public endpoint, no auth needed) ---------------
+  // /api/status carries the disk meter and, on newer services, a
+  // delegates list: delegate-zero is the master's own workers
+  // (is_zero, name "master"), the rest are remote download delegates.
+  // one line each, under the disk meter, answering "is anything
+  // downloading and if not why" at a glance:
+  //   master · online · youtube walled until 03:12 · 0 active
+  //   cloudzy · online · youtube healthy · soundcloud healthy · 1 active
+  //   vm · offline
+  // only the sources a delegate serves are shown, in the order the
+  // service lists delegates and sources. walled/cooldown show the
+  // local HH:MM the cooldown ends; suspect shows its streak. an
+  // offline delegate is listed dimmed with its wall state and active
+  // count omitted — both would be stale, and "offline" is the whole
+  // story. no delegates field (older service) or an empty list
+  // renders nothing at all: no empty box, the page as it was. names
+  // are operator-created but still untrusted text, so every
+  // delegate-supplied string goes through escHtml.
+  function fmtUntil(iso) {
+    var t = new Date(iso);
+    if (isNaN(t.getTime())) return '';
+    return ('0' + t.getHours()).slice(-2) + ':' + ('0' + t.getMinutes()).slice(-2);
+  }
+  function wallSegment(source, w) {
+    var src = String(source).toLowerCase();
+    if (!w || !w.state) return { text: src, cls: '' };
+    var state = String(w.state).toLowerCase();
+    var text = src + ' ' + state;
+    if (state === 'suspect' && typeof w.streak === 'number') {
+      text += ' (streak ' + w.streak + ')';
+    }
+    if ((state === 'walled' || state === 'cooldown') && w.cooldown_until) {
+      var until = fmtUntil(w.cooldown_until);
+      if (until) text += ' until ' + until;
+    }
+    // only the states worth scanning for get a colour; healthy (and
+    // anything unrecognised) stays plain .sub grey.
+    var cls = (state === 'walled' || state === 'cooldown' || state === 'suspect')
+      ? ' delegate-wall ' + state : '';
+    return { text: text, cls: cls };
+  }
+  function renderDelegates(delegates) {
+    if (!delegatesEl) return;
+    if (!Array.isArray(delegates) || !delegates.length) {
+      delegatesEl.innerHTML = '';
+      return;
+    }
+    delegatesEl.innerHTML = delegates.map(function (d) {
+      d = d || {};
+      var name = d.name || d.delegate_id || 'delegate';
+      var html = '<p class="delegate-line' + (d.online ? '' : ' offline') + '">'
+        + '<span class="delegate-name">' + escHtml(name) + '</span>'
+        + ' · ' + (d.online ? 'online' : 'offline');
+      if (d.online) {
+        var wall = d.wall || {};
+        (Array.isArray(d.sources) ? d.sources : []).forEach(function (source) {
+          var seg = wallSegment(source, wall[source]);
+          html += ' · <span class="delegate-source' + seg.cls + '">'
+            + escHtml(seg.text) + '</span>';
+        });
+        var active = typeof d.active_leases === 'number' ? d.active_leases : 0;
+        html += ' · ' + active + ' active';
+      }
+      return html + '</p>';
+    }).join('');
+  }
   function refreshDisk() {
     svc('/api/status').then(function (r) { return r.json(); }).then(function (d) {
-      if (!diskEl || !d || !d.disk) return;
+      if (!d) return;
+      renderDelegates(d.delegates);
+      if (!diskEl || !d.disk) return;
       var total = d.disk.total_bytes || 0;
       var free = d.disk.free_bytes || 0;
       var used = total - free;
@@ -110,6 +189,8 @@
       if (p) p.textContent = 'disk: ' + gb(free) + ' free of ' + gb(total) + ' (' + pct + '% used)';
       if (bar) bar.style.width = pct + '%';
     }).catch(function () {
+      // the disk line says unreachable; the delegate lines keep their
+      // last known state rather than flickering away on one bad poll.
       var p = diskEl && diskEl.querySelector('p');
       if (p) p.textContent = 'disk: service unreachable — check the box.';
     });

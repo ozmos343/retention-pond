@@ -11,7 +11,15 @@ artifacts.
 - `add.js` — the whole client: omni-box (paste a link to queue it, or
   type to search youtube + soundcloud), paged search with load-more per
   section, multi-select batch queue, live queue + retry, disk meter
-  (30s poll), passcode gate, recently-added from the service's public
+  (30s poll) with one delegate status line per download delegate
+  under it (from the same `/api/status` poll: delegate-zero is the
+  master's own workers, then any remotes — `master · online ·
+  youtube walled until 03:12 · 0 active`, only the sources each
+  delegate serves, suspect shows its streak, walled/cooldown show
+  the local until-time, offline delegates listed dimmed with no
+  stale wall state; no `delegates` field or an empty list renders
+  nothing, so an older service looks exactly as before), passcode
+  gate, recently-added from the service's public
   `/api/library.json` (newest 50 shown; the id map keeps the whole
   library so older history rows still resolve). delete buttons on the
   recently-added rows and on download-history rows whose track is
@@ -85,8 +93,13 @@ artifacts.
   batches (truncated / skipped-present status wording, flagged
   skipped-deleted rows, redownload payload + flag clears on success
   / stays with the verbatim error on failure, explicit search-queue
-  payload). pass the built standalone page as the
-  second argument (`node test.js ../add.js <path>/index.html`) to run
+  payload), and delegate status lines (walled master with the local
+  until-time, healthy remote showing only served sources, offline
+  remote dimmed with no stale wall state, container built when the
+  markup predates it, no-field and empty-list statuses render
+  nothing, html in a delegate name escaped). pass the built
+  standalone page as the second argument
+  (`node test.js ../add.js <path>/index.html`) to run
   the built-page checks too — the default path is stale and they
   otherwise skip.
 
@@ -111,7 +124,10 @@ artifacts.
 ## api contract
 
 the client only uses the frozen contract (design §2.2): `GET
-/api/status` (disk meter, public), `GET /api/library.json`
+/api/status` (disk meter + delegate lines, public; `delegates` is
+additive — `[{delegate_id, name, online, sources, active_leases,
+is_zero, wall: {<source>: {state, streak, cooldown_until}}}]`, and
+its absence renders nothing), `GET /api/library.json`
 (recently-added, public), `GET /api/queue` (auth check + queue poll),
 `POST /api/login` (passcode), `GET /api/search`, `POST /api/enqueue`,
 `POST /api/retry`, `POST /api/delete` (library id), `POST /api/cancel`

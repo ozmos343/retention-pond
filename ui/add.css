@@ -40,6 +40,21 @@ ul.tracks li .src{color:#ff00c8;font-size:12px;white-space:nowrap}
 #add-disk{border:1px dashed #333;padding:12px 16px;margin:16px 0;max-width:640px}
 #add-disk .bar{height:10px;background:#111;margin:8px 0}
 #add-disk .bar i{display:block;height:100%;background:#00ff66}
+/* delegate status lines under the disk meter: one wrapping line per
+   delegate, .sub grey with the name in body colour; only the wall
+   states worth scanning for at 2am get colour (suspect/cooldown in
+   the queue's amber, walled in the failed pink), offline delegates
+   dimmed whole. empty container (older service, no delegates) takes
+   no space. overflow-wrap:anywhere keeps a long delegate name from
+   pushing the page sideways at phone width. copy these to build.py
+   too. */
+#add-delegates{max-width:640px;margin:0 0 16px}
+#add-delegates:empty{display:none}
+#add-delegates .delegate-line{margin:2px 0;color:#9aa79f;font-size:14px;overflow-wrap:anywhere}
+#add-delegates .delegate-line.offline{opacity:.55}
+#add-delegates .delegate-name{color:#d8ffe9}
+#add-delegates .delegate-wall.suspect,#add-delegates .delegate-wall.cooldown{color:#ffb000}
+#add-delegates .delegate-wall.walled{color:#ff00c8}
 #add-search{display:flex;gap:8px;flex-wrap:wrap;margin:16px 0;max-width:640px}
 #add-search input{flex:1;min-width:200px;background:#0a0a0a;color:#d8ffe9;border:1px solid #00e5d0;padding:10px 12px;font:inherit}
 #add-search button{background:#00ff66;color:#050505;border:0;font:inherit;font-weight:700;cursor:pointer;padding:10px 16px;min-height:44px}

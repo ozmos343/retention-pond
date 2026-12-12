@@ -59,6 +59,14 @@
 //    clearing the flag on success and keeping it, with the
 //    service's error verbatim, on failure. queueing one search
 //    result is likewise an explicit single-track submit.
+// plus the delegate-status checks:
+// 12. delegates: /api/status delegates render one line each under the
+//    disk meter (walled master with the local until-time, healthy
+//    cloudzy showing only the sources it serves, offline vm dimmed
+//    with no stale wall state), the container is built when the
+//    markup predates it, a status without the field (or with an
+//    empty list) renders nothing, and a delegate name carrying html
+//    metacharacters is escaped, never parsed.
 const fs = require('fs');
 const path = require('path');
 const { JSDOM } = require('jsdom');
@@ -125,8 +133,38 @@ function historyFixture() {
   ];
 }
 
+// the delegates /api/status reports: delegate-zero (the master's own
+// workers) walled on youtube, a healthy remote serving youtube +
+// soundcloud (its wall map also carries suno, which it does not
+// serve and must not show), and an offline remote whose wall state
+// is stale and must not show either.
+const masterCooldownUntil = '2026-12-12T09:12:00Z';
+function delegatesFixture() {
+  return [
+    { delegate_id: 'zero', name: 'master', online: true, sources: ['youtube'], active_leases: 0, is_zero: true,
+      wall: { youtube: { state: 'walled', streak: 3, cooldown_until: masterCooldownUntil } } },
+    { delegate_id: 'cloudzy', name: 'cloudzy', online: true, sources: ['youtube', 'soundcloud'], active_leases: 1, is_zero: false,
+      wall: {
+        youtube: { state: 'healthy', streak: 0, cooldown_until: null },
+        soundcloud: { state: 'healthy', streak: 0, cooldown_until: null },
+        suno: { state: 'healthy', streak: 0, cooldown_until: null },
+      } },
+    { delegate_id: 'vm', name: 'vm', online: false, sources: ['youtube'], active_leases: 0, is_zero: false,
+      wall: { youtube: { state: 'walled', streak: 5, cooldown_until: masterCooldownUntil } } },
+  ];
+}
+// the until-time the line should show: cooldown_until in local HH:MM,
+// computed the same way whatever timezone the suite runs in.
+function localHHMM(iso) {
+  const t = new Date(iso);
+  return ('0' + t.getHours()).slice(-2) + ':' + ('0' + t.getMinutes()).slice(-2);
+}
+
 // mock is per-dom: { queue, history, calls, deleteResp, cancelOverride,
-// clearDoneResp, enqueueResp, historyFetches }.
+// clearDoneResp, enqueueResp, historyFetches, statusResp }.
+// statusResp is an optional function returning the whole /api/status
+// body; without it the mock reports disk only, like an older service
+// with no delegates field.
 // deleteResp / cancelOverride / clearDoneResp / enqueueResp are
 // optional functions taking the parsed body and returning
 // { status, body }; without them the mock mirrors the service:
@@ -151,7 +189,10 @@ function makeFetch(mock) {
   return async (url, opts) => {
     const u = String(url);
     const ok = (body, status = 200) => ({ ok: status < 300, status, json: async () => body });
-    if (u.includes('/api/status')) return ok({ disk: { total_bytes: 30000000000, free_bytes: 13000000000 } });
+    if (u.includes('/api/status')) {
+      if (mock.statusResp) return ok(mock.statusResp());
+      return ok({ disk: { total_bytes: 30000000000, free_bytes: 13000000000 } });
+    }
     if (u.includes('/api/library.json')) return ok(libraryFixture);
     if (u.includes('/api/queue')) return ok({ jobs: mock.queue });
     if (u.includes('/api/history')) { mock.historyFetches++; return ok(mock.history); }
@@ -588,6 +629,87 @@ function check(name, got, want) {
     }));
   dom7.window.__spaAdd.destroy();
 
+  // ---- check 12: delegate status lines ----------------------------------
+  // the html fixture has no #add-delegates (older embed markup), so
+  // this also proves the js builds the container under the disk meter.
+  const diskBody = { disk: { total_bytes: 30000000000, free_bytes: 13000000000 } };
+  const mock8 = { queue: [], history: [], statusResp: () => ({ ...diskBody, delegates: delegatesFixture() }) };
+  const dom8 = new JSDOM(html, { url: 'https://tunes.casuconsulto.click/add/', runScripts: 'dangerously' });
+  dom8.window.fetch = makeFetch(mock8);
+  dom8.window.eval(addJs);
+  await tick(100);
+  const doc8 = dom8.window.document;
+  const delegatesEl8 = doc8.getElementById('add-delegates');
+  check('delegate container built when markup predates it', !!delegatesEl8, true);
+  check('delegate container sits under the disk meter',
+    doc8.getElementById('add-disk').nextElementSibling, delegatesEl8);
+  const delegateLines8 = [...doc8.querySelectorAll('#add-delegates .delegate-line')];
+  check('one line per delegate', delegateLines8.length, 3);
+  check('walled master line, with local until-time', delegateLines8[0].textContent,
+    'master · online · youtube walled until ' + localHHMM(masterCooldownUntil) + ' · 0 active');
+  check('healthy cloudzy line, only served sources', delegateLines8[1].textContent,
+    'cloudzy · online · youtube healthy · soundcloud healthy · 1 active');
+  check('offline vm line, no stale wall state', delegateLines8[2].textContent, 'vm · offline');
+  check('offline line is dimmed', delegateLines8[2].classList.contains('offline'), true);
+  check('walled segment carries the walled class',
+    !!delegateLines8[0].querySelector('.delegate-wall.walled'), true);
+  dom8.window.__spaAdd.destroy();
+
+  // an older service without the delegates field renders nothing —
+  // and the disk meter still works, i.e. nothing threw.
+  const mock9 = { queue: [], history: [] }; // statusResp unset: disk only
+  const dom9 = new JSDOM(html, { url: 'https://tunes.casuconsulto.click/add/', runScripts: 'dangerously' });
+  dom9.window.fetch = makeFetch(mock9);
+  dom9.window.eval(addJs);
+  await tick(100);
+  const doc9 = dom9.window.document;
+  check('no delegates field renders no lines',
+    doc9.querySelectorAll('#add-delegates .delegate-line').length, 0);
+  check('no delegates field leaves the container empty',
+    doc9.getElementById('add-delegates').textContent, '');
+  check('no delegates field still renders the disk meter',
+    doc9.querySelector('#add-disk p').textContent, 'disk: 13.0 gb free of 30.0 gb (57% used)');
+  dom9.window.__spaAdd.destroy();
+
+  // an empty delegates list renders nothing either; and a delegate
+  // name carrying html metacharacters is escaped, never parsed
+  // (suspect + cooldown wording rides along on the same line).
+  const evilName = '<img src=x onerror="alert(1)">';
+  const suspectCooldownUntil = '2026-12-12T11:45:00Z';
+  const mock10 = {
+    queue: [], history: [],
+    statusResp: () => ({ ...diskBody, delegates: [{
+      delegate_id: 'evil', name: evilName, online: true,
+      sources: ['youtube', 'suno'], active_leases: 2, is_zero: false,
+      wall: {
+        youtube: { state: 'suspect', streak: 2, cooldown_until: null },
+        suno: { state: 'cooldown', streak: 4, cooldown_until: suspectCooldownUntil },
+      },
+    }] }),
+  };
+  const dom10 = new JSDOM(html, { url: 'https://tunes.casuconsulto.click/add/', runScripts: 'dangerously' });
+  dom10.window.fetch = makeFetch(mock10);
+  dom10.window.eval(addJs);
+  await tick(100);
+  const doc10 = dom10.window.document;
+  const evilLine = doc10.querySelector('#add-delegates .delegate-line');
+  check('suspect + cooldown line wording', evilLine.textContent,
+    evilName + ' · online · youtube suspect (streak 2) · suno cooldown until '
+    + localHHMM(suspectCooldownUntil) + ' · 2 active');
+  check('delegate name html is not parsed', doc10.querySelector('#add-delegates img'), null);
+  check('delegate name is escaped in the markup',
+    doc10.getElementById('add-delegates').innerHTML.includes('&lt;img'), true);
+  dom10.window.__spaAdd.destroy();
+
+  const mock11 = { queue: [], history: [], statusResp: () => ({ ...diskBody, delegates: [] }) };
+  const dom11 = new JSDOM(html, { url: 'https://tunes.casuconsulto.click/add/', runScripts: 'dangerously' });
+  dom11.window.fetch = makeFetch(mock11);
+  dom11.window.eval(addJs);
+  await tick(100);
+  check('empty delegates list renders no lines',
+    dom11.window.document.querySelectorAll('#add-delegates .delegate-line').length, 0);
+  dom11.window.__spaAdd.destroy();
+
   // ---- the built standalone page is self-contained ----------------------
   if (fs.existsSync(standalonePath)) {
     const page = fs.readFileSync(standalonePath, 'utf8');
@@ -603,6 +725,7 @@ function check(name, got, want) {
     check('standalone page has the history list', page.includes('id="add-history-list"'), true);
     check('standalone page has the clear-done button', page.includes('id="add-clear-done"'), true);
     check('standalone page has the skipped-deleted container', page.includes('id="add-skipped-deleted"'), true);
+    check('standalone page has the delegates container', page.includes('id="add-delegates"'), true);
   } else {
     console.log('SKIP standalone page checks — no built page at', standalonePath, '(run ui/build-standalone.py first)');
   }

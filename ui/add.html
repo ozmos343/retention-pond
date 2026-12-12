@@ -31,6 +31,14 @@
 <!-- ADD-INTERFACE-BEGIN -->
 <section id="add" data-service="{{SERVICE_URL}}">
 <div id="add-disk"><p class="sub">disk: checking&hellip;</p><div class="bar"><i style="width:0%"></i></div></div>
+<!-- delegate status lines render here (see add.js, renderDelegates):
+     one line per download delegate from /api/status — master (the
+     service's own workers) plus any remote delegates — saying who is
+     online, each served source's wall state (healthy / suspect /
+     walled or cooldown until a local time), and how many leases are
+     active. empty (and hidden) when the service reports no
+     delegates, so an older service renders exactly as before. -->
+<div id="add-delegates"></div>
 <div id="add-pass" hidden>
 <p>this page is gated — the download endpoint runs code on the audio box. enter the passcode once; it stays logged in on this device.</p>
 <form id="add-login-form" class="login-form" method="post" action="/api/player/auth"><input type="text" name="username" autocomplete="username" value="oz" class="visually-hidden" aria-hidden="true" tabindex="-1" /><label for="add-passcode">passcode</label><input id="add-passcode" name="password" type="password" placeholder="passcode" aria-label="passcode" autocomplete="current-password" /> <button id="add-login" type="submit">unlock</button></form>
