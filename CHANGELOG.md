@@ -1,5 +1,24 @@
 # changelog
 
+## 1.5.1 — 2026-12-11
+
+- album lookup fix: the correction pass queried musicbrainz with
+  pre-lock native/heuristic names (`itsRucka`, `~ Rucka Rucka Ali`
+  suffixed title) because the text search ran before
+  supplied/catalog locks were applied. it missed, cached the
+  negative under the wrong key, and drain tracks landed
+  album-empty until a manual retag re-queried with corrected
+  names. the primary candidate now queries the authoritative
+  names (manual > supplied/catalog lock, unlocked side
+  affix-stripped against them) and is not gated by the 90 unswap
+  threshold; the swapped-orientation fallback remains only when
+  the artist is not authoritative. negatives cached under
+  pre-lock keys are never queried for locked tracks again — no
+  cache purge needed. fingerprint album/date/recording-id no
+  longer fill when the fingerprint names a different artist than
+  the lock. thresholds, cover guard, precedence, and manual
+  protection unchanged.
+
 ## 1.5.0 — 2026-12-11
 
 tagging architecture fix (oz-approved Dec 11, 2026): heuristic

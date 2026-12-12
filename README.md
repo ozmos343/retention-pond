@@ -6,7 +6,7 @@ tags it properly, fetches lyrics and cover art, and drops a finished mp3
 in a folder. one file, no database, no accounts — one shared passcode
 per instance, operated by staff, not by end users.
 
-this is v1.5.0. it descends from tunes-add 1.1.2, the service that powers
+this is v1.5.1. it descends from tunes-add 1.1.2, the service that powers
 the `/add` page of the tunes player — it started as a verbatim copy
 of that live service, plus the packaging (requirements, systemd unit,
 caddy snippet) it never had, and has grown additively since (delete,
@@ -362,8 +362,14 @@ precedence, per field:
    and `fpcalc` on the host; without either the step is
    disabled-but-wired and falls through.
 4. **musicbrainz text search** — artist+title+duration, quoted
-   phrases, both dash orientations tried (a strong swapped match
-   is the unswap evidence). score ≥ 75 fills album/date/ids, ≥ 85
+   phrases. the query uses the authoritative names (manual >
+   supplied/catalog lock, unlocked side affix-stripped against
+   them) — searching the pre-lock channel name/suffixed title
+   missed and cached negatives under the wrong key, landing
+   tracks album-empty until manual retag (fixed 1.5.1). the
+   swapped dash orientation is a fallback only when the artist
+   is not authoritative (a strong swapped match is the unswap
+   evidence). score ≥ 75 fills album/date/ids, ≥ 85
    may replace title, ≥ 90 required to unswap/replace artist;
    duration must agree within max(15s, 12%) when both known.
    **cover guard:** a `(cover)` marker blocks text search from
@@ -544,7 +550,7 @@ a library entry: `id` (`yt:<video-id>` / `sc:<track-id>` /
 `GET /api/status` answers:
 
 ```json
-{"version": "1.5.0", "max_workers": 3,
+{"version": "1.5.1", "max_workers": 3,
  "disk": {"total_bytes": 0, "free_bytes": 0, "used_bytes": 0, "music_audio_bytes": 0},
  "queue": {"queued": 0, "downloading": 0, "done": 0, "failed": 0},
  "youtube_wall": {"open": false, "cooldown_until": null, "wall_streak": 0},
