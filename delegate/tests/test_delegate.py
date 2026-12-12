@@ -35,6 +35,25 @@ class WallSignatureTests(unittest.TestCase):
         self.assertTrue(pd.is_wall_signature(
             "blah UNABLE TO DOWNLOAD API PAGE: HTTP ERROR 403 blah"))
 
+    def test_age_gate_is_not_wall(self):
+        # the exact live specimen, dec 12: contains the wall
+        # pattern "sign in to confirm" but is per-track terminal
+        age = ("ERROR: [youtube] 3phwtjjulxs: sign in to confirm "
+               "your age. this video may be inappropriate for "
+               "some users. use --cookies-from-browser or "
+               "--cookies for the authentication")
+        self.assertTrue(pd.is_age_gate(age))
+        self.assertFalse(pd.is_wall_signature(age))
+        for text in ("ERROR: This video is age-restricted",
+                     "ERROR: age restricted content",
+                     "Sign in to confirm your age"):
+            self.assertFalse(pd.is_wall_signature(text), text)
+
+    def test_bot_signin_stays_wall(self):
+        bot = "ERROR: [youtube] x: Sign in to confirm you're not a bot"
+        self.assertFalse(pd.is_age_gate(bot))
+        self.assertTrue(pd.is_wall_signature(bot))
+
     def test_ordinary_failures_do_not_match(self):
         for text in ("ERROR: Private video",
                      "ERROR: Video unavailable",
@@ -561,6 +580,85 @@ class DeliveryTests(unittest.TestCase):
         import base64
         self.assertEqual(base64.b64decode(cover["bytes_base64"]),
                          b"\xff\xd8jpeg")
+
+
+class ResilienceTests(unittest.TestCase):
+    """death-cause logging + loop survival (dec 12 silent deaths)."""
+
+    def test_delivery_unexpected_exception_holds_not_dies(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            store = pd.HoldStore(workdir)
+            rel = os.path.join("hold", "job1.mp3")
+            with open(os.path.join(workdir, rel), "wb") as f:
+                f.write(b"fake")
+            entry = store.add({
+                "kind": "artifact", "job_id": "job1",
+                "lease_id": "l1", "source": "youtube",
+                "artifact": rel, "sha256": "x",
+                "metadata": {}, "cover": None})
+            client = FakeClient(upload_outcomes=[
+                RuntimeError("dns exploded sideways")])
+            outcome = pd.deliver_artifact(
+                client, store, entry, sleep=lambda secs: None)
+            self.assertEqual(outcome, "held")
+            self.assertEqual(len(store.pending()), 1)
+
+    def test_fail_report_unexpected_exception_holds(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            store = pd.HoldStore(workdir)
+            entry = store.add({
+                "kind": "fail", "job_id": "j9", "lease_id": "l9",
+                "source": "youtube", "error": "age gate",
+                "wall_signature": False})
+            client = FakeClient(fail_outcomes=[
+                ValueError("encoding surprise")])
+            self.assertEqual(
+                pd.report_fail(client, store, entry,
+                               sleep=lambda secs: None),
+                "held")
+            self.assertEqual(len(store.pending()), 1)
+
+    def test_heartbeat_loop_survives_unexpected_error(self):
+        cfg = pd.Config.from_env(base_env())
+        with tempfile.TemporaryDirectory() as workdir:
+            cfg = pd.dataclasses.replace(cfg, workdir=workdir)
+            delegate = pd.Delegate(cfg, client=FakeClient())
+            delegate.needs_hello = False
+            delegate.heartbeat_secs = 0.01
+            calls = []
+
+            def flaky():
+                calls.append(1)
+                if len(calls) == 1:
+                    raise RuntimeError("boom")
+                delegate.shutdown.set()
+                return True
+
+            delegate.heartbeat_once = flaky
+            delegate.heartbeat_loop()  # must return, not raise
+            self.assertGreaterEqual(len(calls), 2)
+            self.assertTrue(delegate.needs_hello)
+
+    def test_mutagen_warning_once_per_run(self):
+        # env here has no mutagen; if it ever does, tag_mp3
+        # succeeds and the once-only assertion is moot.
+        try:
+            import mutagen  # noqa: F401
+            self.skipTest("mutagen importable in this env")
+        except Exception:
+            pass
+        lines = []
+        orig_log, orig_flag = pd.log, pd._mutagen_warned
+        pd.log = lines.append
+        pd._mutagen_warned = False
+        try:
+            for _ in range(3):
+                self.assertFalse(pd.tag_mp3("/nonexistent.mp3",
+                                            {}, ""))
+        finally:
+            pd.log, pd._mutagen_warned = orig_log, orig_flag
+        self.assertEqual(
+            len([ln for ln in lines if "mutagen" in ln]), 1)
 
 
 class MiscTests(unittest.TestCase):

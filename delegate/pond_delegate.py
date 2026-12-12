@@ -20,6 +20,7 @@ pipeline, which stays on the master. a suno-less delegate is
 spec-legal -- `sources` in hello is what this delegate is willing
 to fetch, and suno simply is not listed.
 """
+import atexit
 import base64
 import dataclasses
 import hashlib
@@ -34,13 +35,14 @@ import socket
 import subprocess
 import sys
 import threading
+import traceback
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-DELEGATE_VERSION = "1.1.0"
+DELEGATE_VERSION = "1.2.0"
 LRCLIB_API = "https://lrclib.net/api/get"
 USER_AGENT = "pond-delegate/%s" % DELEGATE_VERSION
 
@@ -60,6 +62,21 @@ WALL_PATTERNS = (
     "only images are available",
     "sign in to confirm",
     "unable to download api page: http error 403",
+)
+
+# age-gate is per-track terminal without cookies, NOT an egress
+# wall -- but yt-dlp phrases it "sign in to confirm your age",
+# which contains the wall pattern "sign in to confirm". checked
+# BEFORE the wall patterns everywhere (delegate + master mirror):
+# an age failure is ordinary (consumes attempts, caps at 3, then
+# failed; resubmit retries if cookies arrive later) and never
+# counts toward the breaker or earns a wall exclusion. bot
+# sign-in ("confirm you're not a bot") stays wall.
+AGE_GATE_PATTERNS = (
+    "confirm your age",
+    "age-restricted",
+    "age restricted",
+    "inappropriate for some users",
 )
 
 # pacing: egress reputation is the scarce resource, so we drain
@@ -87,6 +104,18 @@ def log(msg):
     """
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     print("%s pond-delegate: %s" % (stamp, msg), flush=True)
+
+
+def log_exception(context):
+    """log the active exception with full traceback, line by line.
+
+    silent death is the enemy: dec 12 the vm delegate vanished 3x
+    with nothing in the log. every catch-all path routes here so
+    the next death at least leaves a body.
+    """
+    log("!!! %s" % context)
+    for line in traceback.format_exc().rstrip().splitlines():
+        log("!!!   %s" % line)
 
 
 def iso_utc(epoch):
@@ -332,13 +361,27 @@ def metadata_from_info(source, info, lease):
             "album": album or ""}
 
 
+def is_age_gate(text):
+    """true when yt-dlp output is an age-gate refusal.
+
+    per-track, cookie-fixable, not an egress wall. see
+    AGE_GATE_PATTERNS for why this is checked first.
+    """
+    low = (text or "").lower()
+    return any(p in low for p in AGE_GATE_PATTERNS)
+
+
 def is_wall_signature(text):
     """true when yt-dlp output matches the wall signature.
 
     case-insensitive substring over the four master patterns: the
     player-api 403 / storyboard-only / bot-check family, as opposed
-    to a per-video failure like private or removed.
+    to a per-video failure like private or removed. age-gate is
+    excluded first: "sign in to confirm your age" contains the
+    bot-check pattern but means something entirely different.
     """
+    if is_age_gate(text):
+        return False
     low = (text or "").lower()
     return any(p in low for p in WALL_PATTERNS)
 
@@ -987,6 +1030,9 @@ def fetch_cover_jpg(thumb_url, tmpdir):
         return None
 
 
+_mutagen_warned = False
+
+
 def tag_mp3(mp3_path, metadata, lyrics_plain):
     """write id3 tags via mutagen when importable; skip otherwise.
 
@@ -998,8 +1044,14 @@ def tag_mp3(mp3_path, metadata, lyrics_plain):
         from mutagen.easyid3 import EasyID3
         from mutagen.id3 import ID3, USLT
     except Exception:
-        log("mutagen not importable; delivering untagged artifact "
-            "(metadata still rides in complete)")
+        # once per run, not once per track: master rewrites id3
+        # at registration, so this is a config note, not an event.
+        global _mutagen_warned
+        if not _mutagen_warned:
+            _mutagen_warned = True
+            log("mutagen not importable; delivering untagged "
+                "artifacts (metadata still rides in complete; "
+                "master rewrites id3) -- logged once per run")
         return False
     try:
         try:
@@ -1316,24 +1368,43 @@ def _deliver_artifact(client, store, entry, max_attempts=4,
 
 
 def report_fail(client, store, entry, max_attempts=4, sleep=time.sleep):
-    """exclusive-delivery wrapper around _report_fail."""
+    """exclusive-delivery wrapper around _report_fail.
+
+    an unexpected exception (dns oddity, disk error, encoding
+    surprise) holds the entry for the next flush instead of
+    killing the caller -- flush_holds runs on the claim-loop
+    thread, where an escape used to be process death.
+    """
     if not store.try_begin_delivery(entry.get("job_id")):
         return "held"
     try:
         return _report_fail(client, store, entry,
                             max_attempts=max_attempts, sleep=sleep)
+    except Exception:
+        log_exception("unexpected error reporting fail for job %s; "
+                      "holding entry" % entry.get("job_id"))
+        return "held"
     finally:
         store.end_delivery(entry.get("job_id"))
 
 
 def deliver_artifact(client, store, entry, max_attempts=4,
                      sleep=time.sleep):
-    """exclusive-delivery wrapper around _deliver_artifact."""
+    """exclusive-delivery wrapper around _deliver_artifact.
+
+    same contract as report_fail: unexpected exceptions hold the
+    artifact (bytes kept) and log a traceback; they never take
+    the process down with a finished download in hand.
+    """
     if not store.try_begin_delivery(entry.get("job_id")):
         return "held"
     try:
         return _deliver_artifact(client, store, entry,
                                  max_attempts=max_attempts, sleep=sleep)
+    except Exception:
+        log_exception("unexpected error delivering job %s; holding "
+                      "artifact locally" % entry.get("job_id"))
+        return "held"
     finally:
         store.end_delivery(entry.get("job_id"))
 
@@ -1502,6 +1573,13 @@ class Delegate:
                        else ""))
                 if e.status == 401:
                     self.needs_hello = True
+            except Exception:
+                # heartbeat must never die quietly: a dead
+                # heartbeat thread looks exactly like a dead
+                # delegate to the master. log, back off, retry.
+                log_exception("unexpected heartbeat error; will "
+                              "re-hello and retry")
+                self.needs_hello = True
             self.shutdown.wait(self.heartbeat_secs)
 
     # -- lease renewal ---------------------------------------------
@@ -1528,6 +1606,12 @@ class Delegate:
                     "anyway, complete dedups master-side"
                     % (lease.get("job_id"), e.status, e.body))
                 return
+            except Exception:
+                log_exception("unexpected lease-renew error for job "
+                              "%s; retrying soon, job continues"
+                              % lease.get("job_id"))
+                if stop.wait(30):
+                    return
 
     # -- workers ---------------------------------------------------
     def worker(self, lease):
@@ -1541,9 +1625,9 @@ class Delegate:
         renewer.start()
         try:
             self._run_job(lease)
-        except Exception as e:  # a worker must never take us down
-            log("!!! unexpected worker error on job %s: %r"
-                % (job_id, e))
+        except Exception:  # a worker must never take us down
+            log_exception("unexpected worker error on job %s"
+                          % job_id)
         finally:
             renew_stop.set()
             with self._active_lock:
@@ -1733,6 +1817,16 @@ class Delegate:
                     self.needs_hello = True
                 self.shutdown.wait(backoff)
                 backoff = min(BACKOFF_CAP_SECS, backoff * 2)
+            except Exception:
+                # the claim loop is the process. anything that
+                # escapes the master-error handlers above (hold
+                # flush disk errors, dns/encoding surprises in
+                # delivery, store corruption) backs off and
+                # retries instead of dying silently mid-drain.
+                log_exception("unexpected claim-loop error; backing "
+                              "off %.0fs and continuing" % backoff)
+                self.shutdown.wait(backoff)
+                backoff = min(BACKOFF_CAP_SECS, backoff * 2)
         log("shutdown: no longer claiming; letting %d in-flight "
             "job(s) finish (leases expire master-side if we are "
             "killed first)" % self.active_count())
@@ -1743,30 +1837,84 @@ class Delegate:
                "y" if len(self.store.entries()) == 1 else "ies"))
         return 0
 
-    def request_shutdown(self):
+    def request_shutdown(self, signum=None):
+        name = ("signal %d" % signum) if signum else "shutdown"
+        try:
+            name = signal.Signals(signum).name if signum else name
+        except (ValueError, AttributeError):
+            pass
         if self.shutdown.is_set():
-            log("!!! second signal: exiting immediately; leases "
-                "expire master-side, held artifacts stay on disk")
+            log("!!! second signal (%s): exiting immediately "
+                "code=130; leases expire master-side, held "
+                "artifacts stay on disk" % name)
             os._exit(130)
-        log("signal received: stopping claims, draining in-flight")
+        log("%s received: stopping claims, draining in-flight "
+            "(clean exit code=0 when drained)" % name)
         self.shutdown.set()
 
 
+# last words, whatever they are. set by main() as the exit path
+# becomes known; the atexit hook prints it even on paths main
+# did not foresee. sigkill/oom/vm-replacement bypass atexit --
+# that absence is itself the signal, and the supervisor's
+# exit-code line is the other half of the record.
+_exit_state = {"reason": "unknown (no exit path recorded)",
+               "code": None}
+
+
+def _log_exit():
+    log("exiting: reason=%s code=%s"
+        % (_exit_state["reason"], _exit_state["code"]))
+
+
 def main(argv=None):
-    """entry point. exit 2 on config/version problems, else 0."""
+    """entry point. exit 2 on config/version problems, else 0.
+
+    every exit path logs its reason + code: clean drain (0),
+    config/version refusal (2), unhandled exception (1, full
+    traceback). a supervisor watching exit codes plus this line
+    can tell a deploy restart from a crash from a kill.
+    """
+    atexit.register(_log_exit)
     try:
         config = Config.from_env()
     except ConfigError as e:
         print("pond-delegate: config error: %s" % e, file=sys.stderr)
+        _exit_state.update(reason="config error", code=2)
         return 2
     delegate = Delegate(config)
 
     def _handler(signum, frame):
-        delegate.request_shutdown()
+        _exit_state["reason"] = "signal %d, drained" % signum
+        delegate.request_shutdown(signum)
 
     signal.signal(signal.SIGTERM, _handler)
     signal.signal(signal.SIGINT, _handler)
-    return delegate.run()
+    try:
+        code = delegate.run()
+    except SystemExit as e:
+        # hello version-floor refusal raises SystemExit(2) from
+        # whichever thread hellos first; on the claim thread it
+        # lands here.
+        _exit_state.update(reason="systemexit (version floor?)",
+                           code=e.code)
+        log("exiting via systemexit code=%s" % (e.code,))
+        raise
+    except KeyboardInterrupt:
+        _exit_state.update(reason="keyboardinterrupt", code=130)
+        log("keyboardinterrupt outside signal handler; exiting "
+            "code=130")
+        return 130
+    except Exception:
+        _exit_state.update(reason="unhandled exception", code=1)
+        log_exception("unhandled exception in main; exiting "
+                      "code=1 (supervisor should restart us)")
+        return 1
+    if _exit_state["code"] is None:
+        _exit_state["code"] = code
+        if _exit_state["reason"].startswith("unknown"):
+            _exit_state["reason"] = "clean shutdown"
+    return code
 
 
 if __name__ == "__main__":
