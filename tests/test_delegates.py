@@ -594,6 +594,31 @@ class DelegateContractTest(unittest.TestCase):
         with app.state_lock:
             self.assertEqual(app.queue[0]["attempt"], 1)
 
+    def test_age_gate_fail_is_ordinary_even_if_delegate_says_wall(self):
+        # old delegate build classifies "sign in to confirm your
+        # age" as wall (contains the bot pattern); master
+        # re-derivation must correct it: attempt consumed, no
+        # breaker streak, no wall exclusion.
+        delegate_id, token = self.make_delegate()
+        self.add_job("vid1")
+        lease = self.claim(token)[0]
+        status, data = self.req(
+            "POST", "/api/delegate/jobs/%s/fail" % lease["job_id"],
+            token=token, body={
+                "lease_id": lease["lease_id"],
+                "error": "download failed: ERROR: [youtube] vid1: "
+                         "Sign in to confirm your age. This video "
+                         "may be inappropriate for some users",
+                "wall_signature": True})
+        self.assertEqual(data["disposition"], "requeued")
+        with app.state_lock:
+            job = app.queue[0]
+            self.assertEqual(job["attempt"], 1)
+            self.assertNotIn("wall_excluded_delegate_id", job)
+            record = app._delegate_by_id_locked(delegate_id)
+            self.assertEqual(
+                record["wall"]["youtube"]["streak"], 0)
+
     # -- revocation / delegate-zero / status -----------------------------
     def test_revoke_stops_claims_inflight_completes(self):
         delegate_id, token = self.make_delegate()

@@ -38,6 +38,21 @@ class WallSignatureTest(unittest.TestCase):
         ):
             self.assertTrue(app._is_youtube_wall(text), text)
 
+    def test_age_gate_is_not_wall_bot_stays_wall(self):
+        age = ("download failed: ERROR: [youtube] 3phwtjjulxs: "
+               "Sign in to confirm your age. This video may be "
+               "inappropriate for some users. Use "
+               "--cookies-from-browser or --cookies for the "
+               "authentication")
+        self.assertTrue(app._is_youtube_age_gate(age))
+        self.assertFalse(app._is_youtube_wall(age))
+        for text in ("ERROR: This video is age-restricted",
+                     "ERROR: age restricted"):
+            self.assertFalse(app._is_youtube_wall(text), text)
+        bot = "ERROR: [youtube] x: Sign in to confirm you're not a bot"
+        self.assertFalse(app._is_youtube_age_gate(bot))
+        self.assertTrue(app._is_youtube_wall(bot))
+
     def test_per_video_failures_are_not_wall(self):
         for text in (
             "download failed: ERROR: [youtube] x: Private video",

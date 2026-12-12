@@ -22,7 +22,7 @@ import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 BASE = os.path.dirname(os.path.abspath(__file__))
 QUEUE_FILE = os.path.join(BASE, "queue.json")
 LIBRARY_FILE = os.path.join(BASE, "library.json")
@@ -136,7 +136,7 @@ if _seed_dirs.strip():
     SEED_DIRS = [d.strip() for d in _seed_dirs.split(",") if d.strip()]
 
 COOKIE_NAME = "tunes-add-session"
-MB_UA = "retention-pond/1.5.1 (https://tunes.casuconsulto.click; oz)"
+MB_UA = "retention-pond/1.5.2 (https://tunes.casuconsulto.click; oz)"
 
 # ---------------------------------------------------------------- state
 state_lock = threading.Lock()
@@ -1547,11 +1547,36 @@ _YT_WALL_PATTERNS = (
     "unable to download api page: http error 403",
 )
 
+# Age-gate is per-track terminal without cookies, NOT an egress
+# wall -- but yt-dlp phrases it "sign in to confirm your age",
+# which contains the bot-check wall pattern above. Checked BEFORE
+# the wall patterns (delegate mirrors this): age failures are
+# ordinary (consume attempts, cap, then failed; resubmit retries
+# if cookies arrive), never count toward any breaker, and earn
+# no wall exclusion. Bot sign-in ("confirm you're not a bot")
+# stays wall. Master re-derivation in _delegate_fail means even
+# an old delegate reporting wall=True for an age-gated track is
+# corrected here.
+_YT_AGE_GATE_PATTERNS = (
+    "confirm your age",
+    "age-restricted",
+    "age restricted",
+    "inappropriate for some users",
+)
+
+
+def _is_youtube_age_gate(text):
+    """True when yt-dlp output is an age-gate refusal."""
+    low = (text or "").lower()
+    return any(p in low for p in _YT_AGE_GATE_PATTERNS)
+
 
 def _is_youtube_wall(text):
     """True when yt-dlp output matches the player-API wall signature
     (formats withheld / bot-check), as opposed to a per-video failure
-    like private/removed/age-gated."""
+    like private/removed/age-gated. Age-gate excluded first."""
+    if _is_youtube_age_gate(text):
+        return False
     low = (text or "").lower()
     return any(p in low for p in _YT_WALL_PATTERNS)
 
