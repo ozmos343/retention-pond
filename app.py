@@ -2944,11 +2944,19 @@ def _retag_one(entry, force, dry_run):
                if (id3.get(f) or "") != (entry.get(f) or "")}
         if div:
             result["id3_divergence"] = div
-    if dry_run or not proposed:
+    if dry_run or (not proposed and not result.get(
+            "id3_divergence")):
         if blocked and not proposed:
             result["category"] = "manual-excluded"
         return result
     fields = dict(proposed)
+    if result.get("id3_divergence"):
+        # delegate artifacts can arrive with empty id3 (no mutagen
+        # on that host); apply syncs all three frames from the
+        # corrected tags, not just the changed fields.
+        for field in ("artist", "title", "album"):
+            fields[field] = tags[field]
+        result["id3_sync"] = True
     updated, err = apply_tag_edit(lib_id, fields, manual=False)
     if err:
         result["error"] = err[1]
