@@ -1,5 +1,29 @@
 # changelog
 
+## 1.5.3 — 2026-12-12
+
+one-shot youtube probe for delegate-zero. no protocol change,
+delegate floor unchanged.
+
+- `POND_ZERO_YOUTUBE_PROBE=1` grants the master's own workers
+  exactly one youtube claim at startup even when youtube is
+  excluded by `POND_ZERO_SOURCES` — test whether a walled master
+  egress recovered without lifting the restriction (which lets
+  zero claim up to 2 youtube concurrently). grant consumed
+  atomically under state_lock only on an actual claim;
+  breaker/exclusion/pacing still gate it and a gated probe stays
+  unspent. after consumption the restriction is restored
+  in-process; remove env + restart to prevent re-grant.
+  `/api/status` gains additive `youtube_probe:
+  available|consumed|off`. arming only when youtube is actually
+  excluded from zero sources.
+- fix: delegate-zero record creation hardcoded all sources,
+  ignoring `POND_ZERO_SOURCES` on first sight (existing-record
+  path already applied it; persisted records masked this in
+  production).
+- tests: exactly-one claim (same poll + later polls), probe off
+  = current behavior, breaker gates without consuming.
+
 ## 1.5.2 — 2026-12-12
 
 delegate resilience + age-gate classification. drain running

@@ -271,7 +271,7 @@ class BatchValidationHttpTest(_HttpBase):
 
     def test_a_status_reports_1_3_0(self):
         _, out = self._get("/api/status", auth=False)
-        self.assertEqual(out.get("version"), "1.5.2")
+        self.assertEqual(out.get("version"), "1.5.3")
 
     def test_b_unauthenticated_batch_is_401(self):
         status, _ = self._post(

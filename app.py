@@ -22,7 +22,7 @@ import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.5.2"
+VERSION = "1.5.3"
 BASE = os.path.dirname(os.path.abspath(__file__))
 QUEUE_FILE = os.path.join(BASE, "queue.json")
 LIBRARY_FILE = os.path.join(BASE, "library.json")
@@ -131,12 +131,41 @@ PORT = int(ENV.get("PORT", "8471"))
 ZERO_SOURCES = [x.strip() for x in
                 ENV.get("POND_ZERO_SOURCES", "").split(",")
                 if x.strip() in KNOWN_SOURCES] or list(KNOWN_SOURCES)
+# one-shot youtube probe (1.5.3): POND_ZERO_YOUTUBE_PROBE=1 grants
+# delegate-zero exactly ONE youtube claim at startup even when
+# youtube is not in POND_ZERO_SOURCES -- the operator lever for
+# testing whether a walled master egress has recovered without
+# lifting the restriction (which would let zero claim up to
+# DELEGATE_SOURCE_CONCURRENCY youtube jobs at once). the grant is
+# consumed atomically in claim_jobs under state_lock, only when a
+# youtube job is actually claimed (breaker/exclusion/pacing still
+# gate it; a gated probe stays available). after consumption the
+# steady-state restriction is restored in-process; removing the
+# env var + restart prevents a re-grant. meaningless when youtube
+# is already in ZERO_SOURCES (no restriction to probe past), so
+# the grant only arms when youtube is excluded. state is exposed
+# additively in /api/status as youtube_probe:
+# available|consumed|off.
+_zero_youtube_probe = {
+    "granted": ENV.get("POND_ZERO_YOUTUBE_PROBE", "").strip()
+    in ("1", "true", "yes") and "youtube" not in ZERO_SOURCES,
+    "consumed": False,
+}
+
+
+def _youtube_probe_state():
+    """available|consumed|off for /api/status. Read under
+    state_lock by callers that need it atomic with a claim."""
+    if not _zero_youtube_probe["granted"]:
+        return "off"
+    return "consumed" if _zero_youtube_probe["consumed"] \
+        else "available"
 _seed_dirs = ENV.get("SEED_DIRS", "")
 if _seed_dirs.strip():
     SEED_DIRS = [d.strip() for d in _seed_dirs.split(",") if d.strip()]
 
 COOKIE_NAME = "tunes-add-session"
-MB_UA = "retention-pond/1.5.2 (https://tunes.casuconsulto.click; oz)"
+MB_UA = "retention-pond/1.5.3 (https://tunes.casuconsulto.click; oz)"
 
 # ---------------------------------------------------------------- state
 state_lock = threading.Lock()
@@ -1711,7 +1740,7 @@ def _zero_delegate_locked():
     zero = {"delegate_id": ZERO_DELEGATE_ID, "name": "master",
             "token_hash": None, "created_at": now_iso(),
             "last_seen_at": None, "revoked": False, "is_zero": True,
-            "sources": list(KNOWN_SOURCES),
+            "sources": list(ZERO_SOURCES),
             "concurrency": MAX_WORKERS, "hostname": "master",
             "version": VERSION, "wall": {}}
     delegates.append(zero)
@@ -1918,6 +1947,7 @@ def claim_jobs(delegate_id, max_jobs, now=None):
     wins."""
     now = time.time() if now is None else now
     leases = []
+    probe_consumed_now = False
     with state_lock:
         if delegate_id == ZERO_DELEGATE_ID:
             _zero_delegate_locked()
@@ -1956,7 +1986,19 @@ def claim_jobs(delegate_id, max_jobs, now=None):
             if j.get("status") != "queued" or j.get("cancelled"):
                 continue
             source = j.get("source")
-            if source not in sources:
+            # one-shot probe (1.5.3): delegate-zero may claim a
+            # single youtube job past its source restriction while
+            # the grant is unconsumed. candidacy only -- the grant
+            # is consumed below, after pacing/exclusion/breaker
+            # gates pass and the lease is actually assigned, so a
+            # gated probe is never spent on a job not claimed.
+            probe_candidate = (
+                delegate_id == ZERO_DELEGATE_ID
+                and source == "youtube"
+                and source not in sources
+                and _zero_youtube_probe["granted"]
+                and not _zero_youtube_probe["consumed"])
+            if source not in sources and not probe_candidate:
                 continue
             if per_source.get(source, 0) >= \
                     DELEGATE_SOURCE_CONCURRENCY:
@@ -1971,6 +2013,13 @@ def claim_jobs(delegate_id, max_jobs, now=None):
                 continue
             if not _source_claimable_locked(delegate, source, now):
                 continue
+            if probe_candidate:
+                # consume atomically (state_lock held): exactly one
+                # youtube claim past the restriction, ever, for
+                # this grant -- later jobs in this same claim loop
+                # and every later poll see consumed=True.
+                _zero_youtube_probe["consumed"] = True
+                probe_consumed_now = True
             lease_id = secrets.token_hex(16)
             # claimed (by another delegate, by the probe, or after
             # expiry): the exclusion has done its job.
@@ -2005,6 +2054,10 @@ def claim_jobs(delegate_id, max_jobs, now=None):
             print("delegate: %s claimed job %s (%s %s)" % (
                 name, lease["job_id"], lease["source"],
                 lease["origin_id"]), flush=True)
+        if probe_consumed_now:
+            print("delegate: master one-shot youtube probe consumed "
+                  "(POND_ZERO_YOUTUBE_PROBE); zero youtube claims "
+                  "stop here", flush=True)
     return leases
 
 
@@ -4057,6 +4110,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif s == "failed":
                     counts["failed"] += 1
             delegate_status = _delegate_status_locked(time.time())
+            probe_state = _youtube_probe_state()
         self._json(200, {
             "version": VERSION,
             "max_workers": MAX_WORKERS,
@@ -4065,6 +4119,9 @@ class Handler(BaseHTTPRequestHandler):
                      "music_audio_bytes": music_audio_bytes()},
             "queue": counts,
             "youtube_wall": _yt_breaker_status(),
+            # one-shot probe state (1.5.3), additive:
+            # available|consumed|off
+            "youtube_probe": probe_state,
             "delegates": delegate_status,
         })
 

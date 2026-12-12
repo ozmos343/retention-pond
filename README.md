@@ -10,7 +10,7 @@ per instance, operated by staff, not by end users. a pond, technically.
 things go in, tagged mp3s come out, and occasionally youtube stands on
 the bank throwing 403s at the water.
 
-this is v1.5.2. it descends from tunes-add 1.1.2, the service that powers
+this is v1.5.3. it descends from tunes-add 1.1.2, the service that powers
 the `/add` page of the tunes player — it started as a verbatim copy
 of that live service, plus the packaging (requirements, systemd unit,
 caddy snippet) it never had, and has grown additively since (delete,
@@ -581,7 +581,18 @@ usually start lying, so it is written down:
   external delegates' wall state persists in
   `delegates.json`; delegate-zero's youtube breaker stays in-memory
   as in 1.3.1 (a restart resets it; `youtube_wall` in status is
-  that same fact).
+  that same fact). to test whether a walled master egress has
+  recovered without lifting the restriction (which would let zero
+  claim up to 2 youtube jobs at once): `POND_ZERO_YOUTUBE_PROBE=1`
+  grants delegate-zero exactly one youtube claim at startup, past
+  `POND_ZERO_SOURCES`; the grant is consumed atomically on that
+  claim (breaker/exclusion/pacing still gate it, and a gated probe
+  stays unspent), then the restriction is restored in-process.
+  `youtube_probe: available|consumed|off` in `/api/status` shows
+  the state. remove the env var and restart after the probe so a
+  future restart doesn't re-grant it. the probe answers "is the
+  wall still up", nothing more — whether master rejoins a drain
+  is a separate operator decision.
 - **status.** the roll call. `GET /api/status` gains `delegates: [{delegate_id,
   name, online, sources, active_leases, is_zero, revoked, wall}]`
   (additive). the /add ui renders one phone-first line per delegate
@@ -596,10 +607,11 @@ a library entry — the pond's permanent record of a track: `id`
 `GET /api/status` answers:
 
 ```json
-{"version": "1.5.2", "max_workers": 3,
+{"version": "1.5.3", "max_workers": 3,
  "disk": {"total_bytes": 0, "free_bytes": 0, "used_bytes": 0, "music_audio_bytes": 0},
  "queue": {"queued": 0, "downloading": 0, "done": 0, "failed": 0},
  "youtube_wall": {"open": false, "cooldown_until": null, "wall_streak": 0},
+ "youtube_probe": "off",
  "delegates": [{"delegate_id": "dlg_zero", "name": "master", "online": true,
                 "sources": ["youtube", "soundcloud", "suno"],
                 "active_leases": 0, "is_zero": true, "revoked": false,

@@ -80,6 +80,9 @@ class DelegateContractTest(unittest.TestCase):
             app._yt_breaker.update(streak=0, open_until=0.0,
                                    pause=app.YT_WALL_PAUSE_START,
                                    probing=False)
+            app.ZERO_SOURCES = list(app.KNOWN_SOURCES)
+            app._zero_youtube_probe.update(granted=False,
+                                           consumed=False)
         for name in os.listdir(app.STAGED_DIR):
             os.unlink(os.path.join(app.STAGED_DIR, name))
         for d in (app.YT_DIR, app.SC_DIR):
@@ -665,6 +668,64 @@ class DelegateContractTest(unittest.TestCase):
         status = app._yt_breaker_status()
         self.assertFalse(status["open"])
         self.assertEqual(status["wall_streak"], 0)
+
+    # -- one-shot youtube probe (1.5.3) -------------------------------
+    def _arm_probe(self):
+        app.ZERO_SOURCES = ["soundcloud", "suno"]
+        app._zero_youtube_probe.update(granted=True, consumed=False)
+
+    def test_probe_grants_exactly_one_youtube_claim(self):
+        self._arm_probe()
+        self.add_job("vid1")
+        self.add_job("vid2")
+        self.add_job("sc1", "soundcloud")
+        leases = app.claim_jobs(app.ZERO_DELEGATE_ID, 3)
+        # one youtube (the probe) + soundcloud unaffected; the
+        # second youtube job is not claimed in the same poll
+        self.assertEqual(sorted(l["source"] for l in leases),
+                         ["soundcloud", "youtube"])
+        self.assertEqual(app._youtube_probe_state(), "consumed")
+        # nor in any later poll: steady-state restriction restored
+        leases = app.claim_jobs(app.ZERO_DELEGATE_ID, 3)
+        self.assertEqual(leases, [])
+        with app.state_lock:
+            vid2 = [j for j in app.queue
+                    if j["origin_id"] == "vid2"][0]
+        self.assertEqual(vid2["status"], "queued")
+
+    def test_probe_off_is_current_behavior(self):
+        app.ZERO_SOURCES = ["soundcloud", "suno"]
+        self.assertEqual(app._youtube_probe_state(), "off")
+        self.add_job("vid1")
+        self.add_job("sc1", "soundcloud")
+        leases = app.claim_jobs(app.ZERO_DELEGATE_ID, 3)
+        self.assertEqual([l["source"] for l in leases],
+                         ["soundcloud"])
+
+    def test_breaker_gates_probe_without_consuming_it(self):
+        self._arm_probe()
+        with app.state_lock:
+            app._yt_breaker.update(streak=app.YT_WALL_THRESHOLD,
+                                   open_until=time.time() + 1800,
+                                   probing=False)
+        self.add_job("vid1")
+        self.add_job("sc1", "soundcloud")
+        leases = app.claim_jobs(app.ZERO_DELEGATE_ID, 3)
+        self.assertEqual([l["source"] for l in leases],
+                         ["soundcloud"])
+        # gated, not spent: the grant survives for when the
+        # breaker pause elapses
+        self.assertEqual(app._youtube_probe_state(), "available")
+        with app.state_lock:
+            app._yt_breaker.update(streak=0, open_until=0.0,
+                                   probing=False)
+            zero = app._zero_delegate_locked()
+            entry = (zero.get("wall") or {}).get("youtube")
+            if entry is not None:
+                entry["next_claim_at"] = 0.0
+        leases = app.claim_jobs(app.ZERO_DELEGATE_ID, 3)
+        self.assertEqual([l["source"] for l in leases], ["youtube"])
+        self.assertEqual(app._youtube_probe_state(), "consumed")
 
     def test_wall_state_survives_master_restart(self):
         # 1.4.1 audit question: external delegate wall state
