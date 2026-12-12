@@ -391,9 +391,9 @@ class LedgerHttpTest(_HttpBase):
         cls._stop()
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def test_a_status_reports_1_2_0(self):
+    def test_a_status_reports_1_3_0(self):
         _, out = self._get("/api/status", auth=False)
-        self.assertEqual(out.get("version"), "1.2.0")
+        self.assertEqual(out.get("version"), "1.3.0")
 
     def test_b_backfill_on_startup(self):
         by_id = self._ledger()

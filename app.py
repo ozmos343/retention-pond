@@ -20,7 +20,7 @@ import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 BASE = os.path.dirname(os.path.abspath(__file__))
 QUEUE_FILE = os.path.join(BASE, "queue.json")
 LIBRARY_FILE = os.path.join(BASE, "library.json")
@@ -32,6 +32,22 @@ LEDGER_FILE = os.path.join(BASE, "ledger.json")
 # resubmitting the same playlist pages through it batch by batch
 # instead of re-offering the same first 200 forever.
 PLAYLIST_BATCH_CAP = 200
+# batch enqueue (1.3.0): a caller that already knows the entries
+# (id/title/url per track) can submit them directly instead of a
+# playlist_url, and the service queues them with NO lookup at
+# enqueue time -- no yt-dlp --flat-playlist call, no suno api call.
+# that lookup was the bottleneck and the rate-limit trigger when a
+# client submitted hundreds of known tracks one playlist_url at a
+# time (~20s of lookup each to relearn id/title the caller already
+# had, until youtube started 502ing the box's lookups). per-track
+# lookup still happens, but in the download workers, where the
+# 3-worker pool + cooldown pace it. classification is the same
+# _plan_enqueue as playlist expansion, so present/queued/deleted
+# filter before the same 200 batch cap and resubmitting pages.
+# the entries list itself is sanity-capped: classification runs
+# over the whole list, a few thousand is fine, unbounded is not.
+BATCH_ENTRIES_MAX = 5000
+KNOWN_SOURCES = ("youtube", "soundcloud", "suno")
 # history: done jobs leave the active queue after this long (1h) into
 # history.json, newest first, capped at this many entries.
 HISTORY_AGE_SECONDS = 3600
@@ -1269,6 +1285,69 @@ def worker_loop():
             time.sleep(2)
 
 
+def _default_origin_url(source, origin_id):
+    """The canonical track url for a source + origin id, used when a
+    batch entry omits url. Same shapes the single-track and
+    playlist paths construct."""
+    if source == "youtube":
+        return "https://www.youtube.com/watch?v=" + origin_id
+    if source == "suno":
+        return "https://suno.com/song/" + origin_id
+    return "https://soundcloud.com/" + origin_id
+
+
+def _validate_batch_entries(data):
+    """Validate a batch-enqueue body {source, entries: [{id, title,
+    url, album?}]} (1.3.0) into (source, entries, error). Exactly
+    one of entries / error is set; on error the caller queues
+    nothing and answers 400 with the error string.
+
+    The contract is deliberately narrow: one source per batch
+    (required, must be known -- unlike the single-track path there
+    is no url to infer it from and no silent youtube default),
+    entries a non-empty list of at most BATCH_ENTRIES_MAX dicts,
+    each with a non-empty string id. title / url / album are
+    optional strings; url defaults per source from the id. Extra
+    keys on an entry are ignored (entry lists in the wild carry
+    e.g. a per-entry source; the top-level source is authoritative
+    for the whole batch). Duplicates within the batch are NOT
+    rejected here: _plan_enqueue already classifies a duplicate id
+    once and counts extra copies in skipped, same as a playlist
+    expansion containing the same track twice."""
+    source = data.get("source")
+    if source not in KNOWN_SOURCES:
+        return None, None, "source must be one of: " + ", ".join(
+            KNOWN_SOURCES)
+    raw = data.get("entries")
+    if not isinstance(raw, list) or not raw:
+        return None, None, "entries must be a non-empty list"
+    if len(raw) > BATCH_ENTRIES_MAX:
+        return None, None, "entries list too large (max %d)" % (
+            BATCH_ENTRIES_MAX)
+    entries = []
+    for i, e in enumerate(raw):
+        if not isinstance(e, dict):
+            return None, None, "entries[%d] must be an object" % i
+        origin_id = e.get("id")
+        if not isinstance(origin_id, str) or not origin_id.strip():
+            return None, None, (
+                "entries[%d].id must be a non-empty string" % i)
+        origin_id = origin_id.strip()
+        entry = {"id": origin_id}
+        for field in ("title", "url", "album"):
+            value = e.get(field)
+            if value is None:
+                value = ""
+            if not isinstance(value, str):
+                return None, None, (
+                    "entries[%d].%s must be a string" % (i, field))
+            entry[field] = value
+        if not entry["url"]:
+            entry["url"] = _default_origin_url(source, origin_id)
+        entries.append(entry)
+    return source, entries, None
+
+
 def _plan_enqueue(entries, source, present_keys, active_keys, seed_ids,
                   deleted, explicit):
     """Classify one submission's expanded entries against what is
@@ -1629,6 +1708,21 @@ class Handler(BaseHTTPRequestHandler):
         playlist_url = data.get("playlist_url")
         entries = []
         album_name = ""
+        # batch enqueue (1.3.0): {source, entries: [{id, title,
+        # url}]} -- the caller already knows the tracks, so there
+        # is NO lookup here at all (see BATCH_ENTRIES_MAX). the
+        # entries shape is exclusive: combining it with
+        # playlist_url or a single id is ambiguous, reject it
+        # rather than guess which the caller meant.
+        is_batch = "entries" in data
+        if is_batch:
+            if playlist_url or origin_id:
+                return self._json(400, {"error":
+                    "entries cannot be combined with playlist_url "
+                    "or id"})
+            source, entries, error = _validate_batch_entries(data)
+            if error:
+                return self._json(400, {"error": error})
         # the URL itself is the authority on source: a pasted suno /
         # soundcloud / youtube URL must not be processed as whatever
         # source the dropdown happened to hold.
@@ -1640,7 +1734,9 @@ class Handler(BaseHTTPRequestHandler):
                 source = "soundcloud"
             elif "youtube.com" in _u or "youtu.be" in _u:
                 source = "youtube"
-        if source == "suno" and playlist_url:
+        if is_batch:
+            pass  # entries already validated above; no lookup
+        elif source == "suno" and playlist_url:
             m = re.search(r"suno\.com/(?:playlist|album)/([0-9a-f-]{36})",
                           playlist_url)
             if m:
@@ -1704,7 +1800,8 @@ class Handler(BaseHTTPRequestHandler):
                 origin_url = "https://suno.com/song/" + origin_id
             entries.append({"id": origin_id, "title": title, "url": origin_url})
         else:
-            return self._json(400, {"error": "missing id or playlist_url"})
+            return self._json(400, {"error":
+                "missing id, playlist_url or entries"})
         # explicit (1.2.0): "this one track, deliberately" -- the
         # ui sends it for a single search-result queue click and for
         # the redownload button on a skipped-deleted flag, and does
@@ -1717,6 +1814,13 @@ class Handler(BaseHTTPRequestHandler):
         # url is safe: a one-track expansion (a pasted song link)
         # counts as deliberate, a real playlist stays filtered.
         explicit = bool(data.get("explicit"))
+        if is_batch:
+            # a batch is bulk by construction, even a one-entry
+            # batch: it never bypasses tombstones, so explicit is
+            # ignored for the entries shape (documented in the
+            # README). bringing a deleted track back stays an
+            # explicit single-track submission.
+            explicit = False
         seed_ids = seed_clip_ids() if source == "suno" else set()
         with state_lock:
             present_keys = set()
@@ -1743,7 +1847,10 @@ class Handler(BaseHTTPRequestHandler):
                     "source": source, "origin_id": e["id"],
                     "title": e.get("title", ""),
                     "origin_url": e.get("url", ""),
-                    "album": album_name,
+                    # batch entries may carry their own album
+                    # (additive, optional); playlist expansion
+                    # stamps the playlist/album name on every job.
+                    "album": e.get("album") or album_name,
                     "status": "queued", "error": None,
                     "added_at": now_iso(), "finished_at": None,
                     "tag_source": None,
@@ -1752,7 +1859,9 @@ class Handler(BaseHTTPRequestHandler):
         # additive response fields (1.2.0): truncated /
         # skipped_present / skipped_deleted ride along on every
         # enqueue response; the pre-1.2.0 fields keep their meaning.
-        if playlist_url:
+        if playlist_url or is_batch:
+            # counts only, no status: status is the single-track
+            # shape's field, and a batch answers like a playlist.
             return self._json(200, counts)
         if counts["queued"] == 0:
             # "deleted" (new) vs "already" (unchanged): the track
