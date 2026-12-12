@@ -1,5 +1,26 @@
 # changelog
 
+## 1.5.4 — 2026-12-12
+
+operator concurrency grant (delegate 1.3.0). oz decision dec 12:
+vm egress survived ~190 tracks unwalled and vm-replacement churn
+is the drain bottleneck, so raise vm delegate 1 -> 3.
+
+- `PATCH /api/delegates/{id}` `{concurrency}` (operator auth,
+  int 1-8): adjust ceiling without revoke+recreate. unknown 404,
+  delegate-zero 400, revoked 409, bad body 400. hello still
+  narrows never widens: delegate env must match a raise; lowering
+  applies on next claim.
+- per-source cap deviation from spec pacing default: explicit
+  operator grant above default 2 raises that external delegate's
+  per-source cap to the grant in master `claim_jobs` and delegate
+  `source_cap` (otherwise youtube-only drain caps at effective 2).
+  default delegates and delegate-zero unchanged at 2/source;
+  5s+jitter pacing cooldown unchanged.
+- tests: PATCH auth/validation/404/zero/revoked, grant 3 claims
+  3 youtube, grant 1 claims 1, default claims 2, patch-raise +
+  hello + claim, delegate source_cap grant.
+
 ## 1.5.3 — 2026-12-12
 
 one-shot youtube probe for delegate-zero. no protocol change,

@@ -206,9 +206,75 @@ class DelegateContractTest(unittest.TestCase):
                 ("GET", "/api/history", None),
                 ("GET", "/api/status", None),
                 ("GET", "/api/delegates", None),
-                ("DELETE", "/api/delegates/dlg_zero", None)):
+                ("DELETE", "/api/delegates/dlg_zero", None),
+                ("PATCH", "/api/delegates/dlg_zero", None)):
             status, _ = self.req(method, path, token=token, body=body)
             self.assertEqual(status, 401, (method, path))
+
+    # -- operator PATCH concurrency (1.5.4) -------------------------
+    def test_patch_delegate_concurrency_validation(self):
+        delegate_id, _ = self.make_delegate(concurrency=1)
+        # auth identical to create/revoke
+        status, _ = self.req("PATCH", "/api/delegates/" + delegate_id,
+                             body={"concurrency": 3})
+        self.assertEqual(status, 401)
+        status, data = self.req("PATCH", "/api/delegates/" + delegate_id,
+                                token=OP, body={"concurrency": 3})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["concurrency"], 3)
+        with app.state_lock:
+            self.assertEqual(
+                app._delegate_by_id_locked(delegate_id)["concurrency"], 3)
+        for bad in ({"concurrency": 0}, {"concurrency": 9},
+                    {"concurrency": "3"}, {"concurrency": True},
+                    {"concurrency": 3, "sources": ["youtube"]}, {}):
+            status, _ = self.req("PATCH", "/api/delegates/" + delegate_id,
+                                 token=OP, body=bad)
+            self.assertEqual(status, 400, bad)
+        status, _ = self.req("PATCH", "/api/delegates/dlg_nope",
+                             token=OP, body={"concurrency": 3})
+        self.assertEqual(status, 404)
+        status, _ = self.req("PATCH", "/api/delegates/dlg_zero",
+                             token=OP, body={"concurrency": 3})
+        self.assertEqual(status, 400)
+        status, _ = self.req("DELETE", "/api/delegates/" + delegate_id,
+                             token=OP)
+        self.assertEqual(status, 200)
+        status, _ = self.req("PATCH", "/api/delegates/" + delegate_id,
+                             token=OP, body={"concurrency": 3})
+        self.assertEqual(status, 409)
+
+    def test_grant_three_claims_three_youtube(self):
+        _, token = self.make_delegate(concurrency=3)
+        for i in range(5):
+            self.add_job("vid%d" % i)
+        leases = self.claim(token, max_jobs=8)
+        self.assertEqual(len(leases), 3)
+        self.assertTrue(all(l["source"] == "youtube" for l in leases))
+
+    def test_grant_one_and_default_two_claim_caps(self):
+        _, token_one = self.make_delegate("one", concurrency=1)
+        _, token_default = self.make_delegate("default")
+        for i in range(6):
+            self.add_job("vid%d" % i)
+        self.assertEqual(len(self.claim(token_one, max_jobs=8)), 1)
+        self.assertEqual(len(self.claim(token_default, max_jobs=8)), 2)
+
+    def test_patch_raise_then_claim_three(self):
+        delegate_id, token = self.make_delegate(concurrency=1)
+        for i in range(4):
+            self.add_job("vid%d" % i)
+        self.assertEqual(len(self.claim(token, max_jobs=8)), 1)
+        status, _ = self.req("PATCH", "/api/delegates/" + delegate_id,
+                             token=OP, body={"concurrency": 3})
+        self.assertEqual(status, 200)
+        # hello with matching env does not narrow the raised ceiling
+        status, _ = self.req("POST", "/api/delegate/hello", token=token,
+                             body={"version": "1.3.0",
+                                   "sources": ["youtube"],
+                                   "concurrency": 3, "hostname": "vm"})
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.claim(token, max_jobs=8)), 2)
 
     def test_hello_version_floor_and_heartbeat_wall(self):
         _, token = self.make_delegate()

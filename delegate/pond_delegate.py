@@ -42,7 +42,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-DELEGATE_VERSION = "1.2.0"
+DELEGATE_VERSION = "1.3.0"
 LRCLIB_API = "https://lrclib.net/api/get"
 USER_AGENT = "pond-delegate/%s" % DELEGATE_VERSION
 
@@ -80,10 +80,14 @@ AGE_GATE_PATTERNS = (
 )
 
 # pacing: egress reputation is the scarce resource, so we drain
-# politely. at most 2 concurrent youtube jobs per delegate, and a
-# 5s + jitter(0-5s) cooldown per source after every job before the
-# next claim of that source. the overall concurrency cap wins when
-# it is lower.
+# politely. default at most 2 concurrent youtube jobs per delegate,
+# and a 5s + jitter(0-5s) cooldown per source after every job before
+# the next claim of that source. deviation (delegate 1.3.0 / master
+# 1.5.4, oz Dec 12 2026): an explicit operator grant above 2 raises
+# the per-source cap to the grant. the delegate cannot see the
+# grant directly; POND_DELEGATE_CONCURRENCY is the operator setting
+# it, and the master remains authoritative -- env above the master
+# ceiling just means the master leases fewer than local room.
 SOURCE_CONCURRENCY_CAPS = {"youtube": 2}
 PACING_COOLDOWN_BASE = 5.0
 PACING_COOLDOWN_JITTER = 5.0
@@ -290,9 +294,11 @@ class Config:
                    hostname=socket.gethostname())
 
     def source_cap(self, source):
-        """effective per-source concurrency: source cap vs overall."""
-        return min(SOURCE_CONCURRENCY_CAPS.get(source, self.concurrency),
-                   self.concurrency)
+        """effective per-source concurrency: default source cap,
+        raised to an explicit operator grant (overall concurrency
+        above the default), never above overall concurrency."""
+        default = SOURCE_CONCURRENCY_CAPS.get(source, self.concurrency)
+        return min(max(default, self.concurrency), self.concurrency)
 
 
 # ---------------------------------------------------------------- metadata

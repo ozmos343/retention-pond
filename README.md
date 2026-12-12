@@ -10,7 +10,7 @@ per instance, operated by staff, not by end users. a pond, technically.
 things go in, tagged mp3s come out, and occasionally youtube stands on
 the bank throwing 403s at the water.
 
-this is v1.5.3. it descends from tunes-add 1.1.2, the service that powers
+this is v1.5.4. it descends from tunes-add 1.1.2, the service that powers
 the `/add` page of the tunes player — it started as a verbatim copy
 of that live service, plus the packaging (requirements, systemd unit,
 caddy snippet) it never had, and has grown additively since (delete,
@@ -501,6 +501,7 @@ operator endpoints (passcode session or machine bearer):
 |---|---|
 | `POST /api/delegates` `{name, sources?, concurrency?}` | create a delegate; `201 {delegate_id, token}` — token shown once, only its sha256 hash is stored |
 | `GET /api/delegates` | list delegates (never token hashes) |
+| `PATCH /api/delegates/{id}` `{concurrency}` | adjust concurrency ceiling 1–8 without revoke+recreate (1.5.4); unknown 404, delegate-zero 400, revoked 409. a grant above the default 2 raises that delegate's per-source cap to the grant; hello still narrows never widens, so delegate env must match a raise. lowering applies next claim |
 | `DELETE /api/delegates/{id}` | revoke: new claims/hello/heartbeat get 401, existing leases may still complete/fail or expire; delegate-zero cannot be revoked |
 
 delegate endpoints (`Authorization: Bearer <token>`, scoped to
@@ -569,10 +570,16 @@ usually start lying, so it is written down:
   delegate is never starved. master-observed outcomes win over
   heartbeat-reported state, except a delegate reporting itself
   walled is honoured. pacing:
-  at most 2 concurrent jobs per delegate per source, 5s + jitter
-  cooldown after each job before that delegate claims that source
-  again — fresh ips drain bulk catalogs over hours, not minutes,
-  on purpose. delegate-zero gets no claim priority; caps bound
+  at most 2 concurrent jobs per delegate per source by default,
+  5s + jitter cooldown after each job before that delegate claims
+  that source again — fresh ips drain bulk catalogs over hours,
+  not minutes, on purpose. deviation (1.5.4, oz dec 12 2026): an
+  explicit operator concurrency grant above 2 (create or PATCH)
+  raises that external delegate's per-source cap to the grant, so
+  a youtube-only drain can actually use concurrency 3; default
+  delegates and delegate-zero stay at 2/source, cooldown unchanged.
+  the grant is an operator decision about a proven egress, not a
+  new default. delegate-zero gets no claim priority; caps bound
   everyone. operator lever: `POND_ZERO_SOURCES=soundcloud,suno` in
   `.env` takes the master's own workers out of rotation for a
   source entirely (e.g. while its egress is known-walled — a
@@ -607,7 +614,7 @@ a library entry — the pond's permanent record of a track: `id`
 `GET /api/status` answers:
 
 ```json
-{"version": "1.5.3", "max_workers": 3,
+{"version": "1.5.4", "max_workers": 3,
  "disk": {"total_bytes": 0, "free_bytes": 0, "used_bytes": 0, "music_audio_bytes": 0},
  "queue": {"queued": 0, "downloading": 0, "done": 0, "failed": 0},
  "youtube_wall": {"open": false, "cooldown_until": null, "wall_streak": 0},

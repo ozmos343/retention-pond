@@ -22,7 +22,7 @@ import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.5.3"
+VERSION = "1.5.4"
 BASE = os.path.dirname(os.path.abspath(__file__))
 QUEUE_FILE = os.path.join(BASE, "queue.json")
 LIBRARY_FILE = os.path.join(BASE, "library.json")
@@ -165,7 +165,7 @@ if _seed_dirs.strip():
     SEED_DIRS = [d.strip() for d in _seed_dirs.split(",") if d.strip()]
 
 COOKIE_NAME = "tunes-add-session"
-MB_UA = "retention-pond/1.5.3 (https://tunes.casuconsulto.click; oz)"
+MB_UA = "retention-pond/1.5.4 (https://tunes.casuconsulto.click; oz)"
 
 # ---------------------------------------------------------------- state
 state_lock = threading.Lock()
@@ -1690,9 +1690,14 @@ ARTIFACT_MAX_BYTES = 50 * 1024 * 1024
 COVER_MAX_BYTES = 2 * 1024 * 1024
 MIN_DELEGATE_VERSION = "1.0.0"
 # pacing (spec §3.4): at most this many concurrent jobs per delegate
-# per source, and a cooldown after each job before that delegate may
-# claim that source again. burning a fresh ip the way ec2's got
-# burned is the failure this exists to prevent.
+# per source by default, and a cooldown after each job before that
+# delegate may claim that source again. burning a fresh ip the way
+# ec2's got burned is the failure this exists to prevent. deviation
+# (1.5.4, oz Dec 12 2026): an explicit operator concurrency grant
+# above this default raises the per-source cap to the grant for that
+# external delegate -- otherwise a youtube-only drain could never
+# use a grant of 3. default delegates stay at 2/source, delegate-zero
+# stays at 2/source, pacing cooldown unchanged.
 DELEGATE_SOURCE_CONCURRENCY = 2
 DELEGATE_COOLDOWN_SECS = 5.0
 DELEGATE_COOLDOWN_JITTER_SECS = 5.0
@@ -2000,8 +2005,10 @@ def claim_jobs(delegate_id, max_jobs, now=None):
                 and not _zero_youtube_probe["consumed"])
             if source not in sources and not probe_candidate:
                 continue
-            if per_source.get(source, 0) >= \
-                    DELEGATE_SOURCE_CONCURRENCY:
+            source_cap = DELEGATE_SOURCE_CONCURRENCY
+            if not delegate.get("is_zero"):
+                source_cap = max(DELEGATE_SOURCE_CONCURRENCY, cap)
+            if per_source.get(source, 0) >= source_cap:
                 continue
             entry = (delegate.get("wall") or {}).get(source)
             if entry is not None and \
@@ -3274,7 +3281,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Access-Control-Allow-Credentials", "true")
             self.send_header("Access-Control-Allow-Methods",
-                             "GET, POST, PUT, DELETE, OPTIONS")
+                             "GET, POST, PUT, PATCH, DELETE, OPTIONS")
             self.send_header("Access-Control-Allow-Headers",
                              "Content-Type, Authorization, X-Lease-Id, "
                              "X-Artifact-Sha256")
@@ -3405,6 +3412,28 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def do_PATCH(self):
+        try:
+            path = urllib.parse.urlparse(self.path).path
+            if self._reject_delegate_bearer(path):
+                return
+            m = re.fullmatch(r"/api/delegates/([^/]+)", path)
+            if m:
+                if not self._require_auth():
+                    return
+                return self._patch_delegate(
+                    urllib.parse.unquote(m.group(1)))
+            self._body()
+            self._json(404, {"error": "not found"})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            print("PATCH error: %r" % e, flush=True)
+            try:
+                self._json(500, {"error": "internal error"})
+            except Exception:
+                pass
+
     def _do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
@@ -3514,6 +3543,47 @@ class Handler(BaseHTTPRequestHandler):
             out = [{k: v for k, v in d.items() if k != "token_hash"}
                    for d in delegates]
         self._json(200, {"delegates": out})
+
+    def _patch_delegate(self, delegate_id):
+        """Operator PATCH (1.5.4): adjust a delegate's concurrency
+        ceiling without revoke+recreate (which would strand the
+        token in the delegate's env). Body: {"concurrency": 1-8}
+        only. Raising above the default 2 also raises that
+        delegate's per-source cap to the grant (see
+        DELEGATE_SOURCE_CONCURRENCY note); hello still narrows,
+        never widens, so the delegate's own env must match a raise
+        before it takes effect. Lowering takes effect on the next
+        claim immediately. Delegate-zero is rejected: its workers
+        are MAX_WORKERS, not an operator grant. Revoked: 409."""
+        data = self._body()
+        if not isinstance(data, dict) or \
+                set(data) != {"concurrency"}:
+            return self._json(400, {"error":
+                                    "body must be {concurrency}"})
+        value = data.get("concurrency")
+        if isinstance(value, bool) or not isinstance(value, int) \
+                or not 1 <= value <= 8:
+            return self._json(400, {"error":
+                                    "concurrency must be int 1-8"})
+        with state_lock:
+            _zero_delegate_locked()
+            record = _delegate_by_id_locked(delegate_id)
+            if record is None:
+                return self._json(404, {"error": "no such delegate"})
+            if record.get("is_zero"):
+                return self._json(400, {"error":
+                                        "delegate-zero concurrency "
+                                        "is not patchable"})
+            if record.get("revoked"):
+                return self._json(409, {"error":
+                                        "delegate is revoked"})
+            record["concurrency"] = value
+            name = record.get("name")
+        save_delegates()
+        print("delegate: patched %s (%s) concurrency=%d" % (
+            name, delegate_id, value), flush=True)
+        self._json(200, {"ok": True, "delegate_id": delegate_id,
+                         "concurrency": value})
 
     def _revoke_delegate(self, delegate_id):
         with state_lock:

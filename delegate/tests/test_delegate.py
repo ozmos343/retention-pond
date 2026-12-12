@@ -262,9 +262,14 @@ class ConfigTests(unittest.TestCase):
     def test_source_cap_overall_wins_when_lower(self):
         cfg = pd.Config.from_env(base_env(POND_DELEGATE_CONCURRENCY="1"))
         self.assertEqual(cfg.source_cap("youtube"), 1)
-        cfg = pd.Config.from_env(base_env(POND_DELEGATE_CONCURRENCY="8"))
+        cfg = pd.Config.from_env(base_env(POND_DELEGATE_CONCURRENCY="2"))
         self.assertEqual(cfg.source_cap("youtube"), 2)
-        self.assertEqual(cfg.source_cap("soundcloud"), 8)
+
+    def test_source_cap_operator_grant_raises_youtube(self):
+        # 1.3.0: explicit grant above default 2 raises per-source cap
+        cfg = pd.Config.from_env(base_env(POND_DELEGATE_CONCURRENCY="3"))
+        self.assertEqual(cfg.source_cap("youtube"), 3)
+        self.assertEqual(cfg.source_cap("soundcloud"), 3)
 
 
 class YtdlpCmdTests(unittest.TestCase):

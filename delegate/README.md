@@ -63,7 +63,7 @@ all config is environment variables:
 | `POND_MASTER_URL` | yes | — | master base url, e.g. `https://add.casuconsulto.click` |
 | `POND_DELEGATE_TOKEN` | yes | — | the delegate token from the master; never logged |
 | `POND_DELEGATE_SOURCES` | no | `youtube,soundcloud` | comma-separated sources this delegate will fetch. `suno` is dropped with a loud log (see above) |
-| `POND_DELEGATE_CONCURRENCY` | no | `2` | overall parallel-job cap (1–16). per-source caps also apply: max 2 concurrent youtube jobs, and the lower of the two wins |
+| `POND_DELEGATE_CONCURRENCY` | no | `2` | overall parallel-job cap (1–16). per-source default max 2 concurrent youtube jobs; an explicit operator grant above 2 (this env matching master PATCH/create) raises the youtube cap to the grant (delegate 1.3.0). master ceiling is authoritative |
 | `POND_DELEGATE_WORKDIR` | no | `./delegate-work` | scratch + held artifacts + `hold-state.json`. needs room for a few mp3s and whatever accumulates during a master outage |
 | `YTDLP_BIN` | no | `yt-dlp` | yt-dlp binary path, e.g. `~/pond-delegate-venv/bin/yt-dlp` |
 | `COOKIES_FILE` | no | — | youtube cookies.txt for *this* delegate (see below). only passed to yt-dlp if set and the file exists |
@@ -178,7 +178,7 @@ plain language when it does.
   slots' worth of jobs. leases are renewed at half-life (every
   ~300s on a 600s lease) while a job runs, including while it
   waits for a per-source slot or pacing cooldown.
-- **pacing:** max 2 concurrent youtube jobs per delegate, and a
+- **pacing:** max 2 concurrent youtube jobs per delegate by default (operator grant above 2 raises it to the grant), and a
   5s + jitter(0–5s) cooldown per source after every job before
   the next claim of that source. bulk catalogs drain over hours,
   not minutes. that is the point: burning a fresh ip the way the
