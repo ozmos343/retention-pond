@@ -336,7 +336,12 @@ class _HttpBase(unittest.TestCase):
         with open(os.path.join(self.tmp, "ledger.json")) as f:
             return {e["id"]: e for e in json.load(f)}
 
-    def _wait_job(self, origin_id, status, timeout=25):
+    def _wait_job(self, origin_id, status, timeout=60):
+        # 60s, not 25: since 1.4.0 an ordinary failure requeues until
+        # attempt 3, and each attempt is separated by the delegate
+        # pacing cooldown (5s + up to 5s jitter) plus the worker's
+        # own 5s rate-limit sleep, so reaching `failed` legitimately
+        # takes longer than the old single-attempt wait allowed.
         deadline = time.time() + timeout
         while time.time() < deadline:
             _, jobs = self._get("/api/queue")
