@@ -6,7 +6,7 @@ tags it properly, fetches lyrics and cover art, and drops a finished mp3
 in a folder. one file, no database, no accounts — one shared passcode
 per instance, operated by staff, not by end users.
 
-this is v1.4.1. it descends from tunes-add 1.1.2, the service that powers
+this is v1.5.0. it descends from tunes-add 1.1.2, the service that powers
 the `/add` page of the tunes player — it started as a verbatim copy
 of that live service, plus the packaging (requirements, systemd unit,
 caddy snippet) it never had, and has grown additively since (delete,
@@ -176,6 +176,9 @@ a breaking change to an existing one.
 | `POST /api/enqueue` | passcode session | one job (`{source, id, title, url}`, plus optional `explicit: true` — see the ledger below), a playlist/set/album expansion (`{playlist_url}`), or a batch of known entries (`{source, entries: [{id, title, url}]}` — see batch enqueue below); dedup by origin id; returns `{queued, skipped, truncated, skipped_present, skipped_deleted}` for a playlist or batch, or the same fields plus `status: "queued"\|"already"\|"deleted"` for a single track |
 | `POST /api/retry` | passcode session | re-queues a failed job by `job_id` (only failed jobs) |
 | `POST /api/delete` | passcode session | deletes a finished download by library `id` (`{id: "yt:…"}`); removes the entry from `library.json`, its mp3 + cover jpg from disk, and its download-history rows, and tombstones it in the ledger; returns `{ok, id, deleted, history_purged, queue_purged}`; 404 when the id is not in the library |
+| `POST /api/tags` | passcode session | manual id3 editor (1.5.0): single `{id, artist?, title?, album?, year?, track_number?, lyrics?}` → `{ok, entry}`, or bulk `{ids, set:{artist?, album?}}` (ids cap 500) → per-id `{results:[{id, ok, entry?\|error?}]}`, partial success, each track atomic; downloaded tracks only, seed/unknown 404 like delete |
+| `POST /api/retag` | passcode session | manual correction re-trigger (1.5.0): `{ids:[…]}` or `{all:true}`, optional `force`/`dry_run`; async → `{job_id, queued}`, progress at `GET /api/retag/<job_id>` |
+| `GET /api/retag/<job_id>` | passcode session | `{state, done, total, changed, skipped_manual, errors, …}` plus per-track audit results |
 | `POST /api/cancel` | passcode session | cancels a job by `job_id`; queued/failed jobs are removed at once, downloading/tagging jobs are flagged and the worker abandons them (job removed, partial file deleted); done jobs get 400 |
 
 job lifecycle: `queued → downloading → tagging → done | failed`.
@@ -327,6 +330,109 @@ explicit single-track submission. combining `entries` with
 batch answers `400 {"error": …}` and queues nothing. auth is the
 same as every enqueue path (passcode session or machine bearer).
 
+**tagging correction (1.5.0).** artist/title used to come from a
+heuristic title split that assumed `artist - title` — wrong on
+`song - artist` titles, which swapped every track of one catalog,
+and the uploader fallback filed hundreds of tracks under channel
+names (`itsRucka`, `kevingatesTV`). now a correction pass runs
+**once, immediately after download** in the tagging stage
+(master-side, including delegate-delivered artifacts at
+registration), and after that **only when manually triggered**
+via `POST /api/retag` — there is no periodic retag, ever.
+precedence, per field:
+
+1. **manual** — fields oz edited via `POST /api/tags`
+   (`manual_fields` on the entry); automation never overwrites
+   them unless a retag sends `force: true`.
+2. **supplied** — authoritative metadata from the submission:
+   batch entries and single enqueue accept optional `artist`
+   (string, per entry; `album` already existed). locks, precisely:
+   supplied artist locks artist, supplied album locks album, batch
+   title locks title identity (deterministic cleanup only — affix
+   and suffix stripping, e.g. `~ Rucka Rucka Ali`). a single-track
+   title is a search-result hint, not a lock. oz-approved catalog
+   entry lists shipped as `catalog_artists.json` count as supplied
+   by origin id, so jobs enqueued before the artist field existed
+   still land correctly. supplied metadata persists on the job and
+   rides the delegate claim additively (old delegates ignore it;
+   master registration enforces it either way).
+3. **acoustid fingerprint** — `fpcalc` (chromaprint) on the mp3 →
+   acoustid lookup. score ≥ 0.7 fills/canonicalizes, ≥ 0.85 may
+   replace a differing artist/title. needs `ACOUSTID_KEY` in `.env`
+   and `fpcalc` on the host; without either the step is
+   disabled-but-wired and falls through.
+4. **musicbrainz text search** — artist+title+duration, quoted
+   phrases, both dash orientations tried (a strong swapped match
+   is the unswap evidence). score ≥ 75 fills album/date/ids, ≥ 85
+   may replace title, ≥ 90 required to unswap/replace artist;
+   duration must agree within max(15s, 12%) when both known.
+   **cover guard:** a `(cover)` marker blocks text search from
+   confirming the named original artist — it would, authoritatively
+   and wrongly (`Cee lo - fuck you (cover)` is a gmcfosho track);
+   fingerprint may identify the actual performer, but a fingerprint
+   hit naming the original artist on a cover-marked track is
+   rejected as suspect.
+5. **heuristic split** — direction-aware now: when one side of
+   `x - y` names the uploader (or its canonical alias) that side
+   is the artist; trailing `~ artist` stripped; numeric left side
+   is not an artist.
+6. **uploader fallback** — canonicalized through the alias map
+   (`itsRucka` → `Rucka Rucka Ali`, `kevingatesTV` → `Kevin Gates`).
+
+below threshold the best existing tags stay and the entry is
+flagged `tag_review` with a reason — never silently mistagged.
+every entry carries the audit trail: `tag_source`,
+`tag_confidence`, `tag_review`, `mb_recording_id`, `acoustid_id`,
+`supplied_artist`, `manual_fields`, `year`, `track_number`.
+musicbrainz is paced 1 req/s with a proper user-agent; lookups are
+cached persistently in `tag-cache.json` (positive forever,
+negative 7 days) keyed by normalized artist/title/duration and by
+fingerprint hash. timeouts are bounded (mb 8s, acoustid 10s,
+fpcalc 30s) and correction failure never fails a download — at
+drain pace (~40s/track) inline correction does not stall anything.
+honest limit: musicbrainz/acoustid coverage is thin for
+parody/nerdcore; no match is expected there and falls through to
+supplied/heuristic, which is why supplied artist exists. cover art
+archive fetch is not in 1.5.0 (thumbnail covers as before).
+
+**manual tag editor (1.5.0).** `POST /api/tags`, auth identical to
+delete (session cookie or machine bearer), downloaded tracks only
+(seed/unknown 404). single: `{id, artist?, title?, album?, year?,
+track_number?, lyrics?}` → `200 {ok: true, entry}`. bulk:
+`{ids: [...], set: {artist?, album?}}` → `200 {results: [{id, ok,
+entry?|error?}]}`, partial success allowed, ids capped at 500,
+duplicates deduped. each track is atomic: id3 written to a temp
+copy, read-back verified, replaced, then the library entry
+updated — any failure leaves file and entry unchanged. validation:
+unknown fields rejected; strings trimmed, max 300 (lyrics 200000);
+empty string clears album/lyrics, artist/title must stay
+non-empty; `year` int or `yyyy` string normalized to int,
+`''`/null clears; `track_number` int 1–999, `''`/null clears;
+bools rejected. edits record `tag_source: "manual"`, `edited_at`,
+and per-field `manual_fields`. cover replace is not in v1.
+
+**manual retag (1.5.0).** `POST /api/retag` with `{ids: [...]}`
+(one track or a selection, cap 5000) or `{all: true}` (library
+snapshot at trigger). `force: true` overwrites manual/supplied
+locks too (default false — locks hold). `dry_run: true` computes
+proposals and writes no tags (the backfill report path; lookup
+cache may populate). async: returns `{job_id, queued}` at once;
+`GET /api/retag/<job_id>` → `{state, done, total, changed,
+skipped_manual, errors, flagged_review, categories, results}` —
+per-track results carry category (`supplied-catalog`, `alias`,
+`unswap`, `fingerprint`, `text-match`, `heuristic`,
+`flagged-review`, `manual-excluded`, `unchanged`), proposed
+changes, blocked manual fields, tag source/confidence, and
+id3-vs-library divergences, so an all-library run is auditable.
+one retag at a time (409 while running); jobs persist in
+`retag-jobs.json` (last 20) and a restart mid-retag reports
+`interrupted` rather than resuming itself — manual means manual.
+the existing-library backfill is exactly this: a manual
+`{all: true, dry_run: true}` run, reviewed, then applied by a
+second manual trigger. in-flight drain tracks land with the new
+correction already applied; a backfill apply catches any that
+landed before it.
+
 **delegates (1.4.0).** the pond can hand download jobs to delegate
 processes on other machines — other egresses — while queue, library
 and ledger stay authoritative here. why: youtube walled this box's
@@ -438,7 +544,7 @@ a library entry: `id` (`yt:<video-id>` / `sc:<track-id>` /
 `GET /api/status` answers:
 
 ```json
-{"version": "1.4.1", "max_workers": 3,
+{"version": "1.5.0", "max_workers": 3,
  "disk": {"total_bytes": 0, "free_bytes": 0, "used_bytes": 0, "music_audio_bytes": 0},
  "queue": {"queued": 0, "downloading": 0, "done": 0, "failed": 0},
  "youtube_wall": {"open": false, "cooldown_until": null, "wall_streak": 0},

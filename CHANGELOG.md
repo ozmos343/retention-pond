@@ -1,5 +1,39 @@
 # changelog
 
+## 1.5.0 — 2026-12-11
+
+tagging architecture fix (oz-approved Dec 11, 2026): heuristic
+title split was swapping `song - artist` tracks and the uploader
+fallback filed catalogs under channel names.
+
+- supplied metadata schema: batch entries and single enqueue
+  accept optional `artist` (album existed); supplied artist locks
+  artist, album locks album, batch title locks title identity
+  (cleanup only). persists on the job, rides the delegate claim
+  additively — old delegates unaffected, floor stays 1.0.0.
+  approved-catalog ground truth (`catalog_artists.json`, gmcfosho
+  71 + rucka 327) counts as supplied by origin id.
+- correction pass once post-download, master-side on both worker
+  paths (delegate registration included), then manual trigger
+  only — no periodic retag. precedence manual > supplied/catalog
+  > acoustid fingerprint (0.7 fill / 0.85 override) > musicbrainz
+  text (75 fill / 85 title / 90 unswap, duration-gated, cover
+  guard) > direction-aware heuristic > uploader alias fallback.
+  persistent lookup cache, mb paced 1/s, bounded timeouts,
+  failure never fails a download, below-threshold flags
+  `tag_review` instead of mistagging. entries carry tag audit
+  fields (source/confidence/review/mb+acoustid ids).
+- `POST /api/tags` manual id3 editor: single + bulk (cap 500),
+  atomic per track, downloaded only, `manual_fields` recorded.
+- `POST /api/retag` manual re-trigger: ids or all, force/dry_run,
+  async job + progress with per-track audit categories. the
+  library backfill is a dry-run retag, reviewed before apply.
+- delegate 1.1.0 uses lease artist when present (optional update;
+  master correction is authoritative for old builds).
+- tests: tagging suite 27 (precedence, cover guard, thresholds,
+  cache, pacing, atomicity rollback, retag trigger/progress,
+  no-periodic assertion, http contract).
+
 ## 1.4.1 — 2026-12-12
 
 delegate hardening, from the 1.4.0 audit, before the rucka bulk
